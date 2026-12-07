@@ -89,7 +89,7 @@ func run(args []string) error {
 	followKinesis := fs.Bool("follow-kinesis", false, "after the S3 catch-up, tail the Kinesis stream until stopped")
 	duckdb := fs.String("duckdb", "",
 		"load sunvolt records into this DuckDB database's inverter_data table instead of writing day files\n"+
-			"(default --since: the newest S3 object already loaded, minus 1h)")
+			"(default --since: the newest S3 object already loaded, minus 1h; the whole archive if none are)")
 
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		fs.Usage()
@@ -145,10 +145,10 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		if newest.IsZero() {
-			return fmt.Errorf("%s has no S3 objects loaded yet; pass --since", opt.duckdb)
+		// Nothing loaded yet: start from the beginning of the archive.
+		if !newest.IsZero() {
+			opt.since = newest.Add(-time.Hour)
 		}
-		opt.since = newest.Add(-time.Hour)
 	} else {
 		backupTime, err := latestBackupTime(filepath.Join(backupsDir, "timescale", "latest"))
 		if err != nil {

@@ -161,16 +161,31 @@ func TestDuckDBSinkAppend(t *testing.T) {
 	}
 	defer sink.Close()
 
-	record := []byte(`{"batteryId":"BAT-1","dateMeasured":"2026-11-28T03:00:00Z","v":1}`) // camelCase works too
-	if err := sink.Append(time.Now(), [][]byte{record, []byte(`not json`)}); err != nil {
+	records := [][]byte{
+		[]byte(`{"batteryId":"BAT-1","dateMeasured":"2026-11-28T03:00:00Z","v":1}`), // camelCase works too
+		// The sunvolt-direct stream's shape: the measurement time is Date.
+		[]byte(`{"CustomerNumber":"C","BatteryId":"BAT-2","Date":"2026-12-07T00:59:33Z","ReceivedDate":"2026-12-07T00:59:58Z","v":1}`),
+		[]byte(`not json`),
+	}
+	if err := sink.Append(time.Now(), records); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := sink.db.QueryRow(`SELECT count(*) FROM inverter_data WHERE payload.v::INT = 1`).Scan(&n); err != nil {
+	var got []string
+	r, err := sink.db.Query(`
+		SELECT battery_id || ' ' || strftime(date_measured AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%S')
+		FROM inverter_data WHERE payload.v::INT = 1 ORDER BY battery_id`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Errorf("rows = %d, want 1", n)
+	for r.Next() {
+		var x string
+		if err := r.Scan(&x); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, x)
+	}
+	if diff := cmp.Diff([]string{"BAT-1 2026-11-28T03:00:00", "BAT-2 2026-12-07T00:59:33"}, got); diff != "" {
+		t.Error(diff)
 	}
 	// Kinesis records aren't S3 objects, so they don't count as S3 progress.
 	if got, err := sink.NewestArrival(ctx); err != nil || !got.IsZero() {
@@ -184,5 +199,24 @@ func TestDuckDBOnlyForSunvolt(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "only works with the sunvolt source") {
 			t.Errorf("%s: err = %v", src, err)
 		}
+	}
+}
+
+func TestDuckDBSinkRejectsUnreadableObject(t *testing.T) {
+	ctx := context.Background()
+	sink, err := openDuckDBSink(ctx, testLog, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	// A whole object in a format the sink can't read must fail, not be marked done with no rows.
+	records := [][]byte{[]byte(`{"deviceId":"X","ts":1}`), []byte(`{"deviceId":"Y","ts":2}`)}
+	err = sink.StoreObject("k", time.Now(), records)
+	if err == nil || !strings.Contains(err.Error(), `first record: {"deviceId":"X"`) {
+		t.Fatalf("err = %v; want an error quoting the first record", err)
+	}
+	if sink.Done("k") {
+		t.Error("unreadable object marked done")
 	}
 }

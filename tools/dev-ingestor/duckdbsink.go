@@ -57,10 +57,22 @@ const insertPlaceholderSystemSQL = `
 INSERT INTO system (battery_id) VALUES (?) ON CONFLICT (battery_id) DO NOTHING`
 
 // recordKey is the part of a Sunvolt record that becomes the inverter_data primary key. encoding/json
-// matches field names case-insensitively, so this reads BatteryId/DateMeasured as well as camelCase.
+// matches field names case-insensitively, so this reads BatteryId as well as batteryId.
+//
+// The measurement time is Date in sunvolt-direct stream records, and DateMeasured in ARIES API entries
+// (what sunvoltarchiver stores). Either is accepted.
 type recordKey struct {
 	BatteryID    string    `json:"batteryId"`
+	Date         time.Time `json:"date"`
 	DateMeasured time.Time `json:"dateMeasured"`
+}
+
+// measured returns the record's measurement time, or zero if it has none.
+func (k recordKey) measured() time.Time {
+	if !k.DateMeasured.IsZero() {
+		return k.DateMeasured
+	}
+	return k.Date
 }
 
 // duckdbSink loads Sunvolt records into the inverter_data table. It is safe for concurrent use; writes are
@@ -140,8 +152,16 @@ func (s *duckdbSink) Done(key string) bool {
 }
 
 // StoreObject loads one S3 object's records and marks its key done, in one transaction.
+//
+// If the object has records but none of them has a battery ID and measurement time, it fails instead: the
+// record format is probably not what recordKey expects, and marking the object done would mean a fixed
+// version skips it.
 func (s *duckdbSink) StoreObject(key string, arrival time.Time, records [][]byte) error {
 	return s.store(arrival, records, func(tx *sql.Tx, stored int) error {
+		if stored == 0 && len(records) > 0 {
+			return fmt.Errorf("s3 object %s: none of its %d records has a battery ID and measurement time; "+
+				"has the record format changed? first record: %.300s", key, len(records), records[0])
+		}
 		_, err := tx.Exec(`
 			INSERT INTO s3_ingest_progress (s3_key, arrival, records, ingested_at)
 			VALUES (?, ?, ?, ?)
@@ -197,12 +217,13 @@ func (s *duckdbSink) store(arrival time.Time, records [][]byte, then func(tx *sq
 	var added []string
 	for _, record := range records {
 		var k recordKey
-		if err := json.Unmarshal(record, &k); err != nil || k.BatteryID == "" || k.DateMeasured.IsZero() {
+		if err := json.Unmarshal(record, &k); err != nil || k.BatteryID == "" || k.measured().IsZero() {
 			skipped++
 			continue
 		}
-		if _, err := upsert.Exec(k.BatteryID, k.DateMeasured.UTC(), string(record)); err != nil {
-			return fmt.Errorf("insert record for %s at %s: %w", k.BatteryID, k.DateMeasured.Format(time.RFC3339), err)
+		measured := k.measured().UTC()
+		if _, err := upsert.Exec(k.BatteryID, measured, string(record)); err != nil {
+			return fmt.Errorf("insert record for %s at %s: %w", k.BatteryID, measured.Format(time.RFC3339), err)
 		}
 		stored++
 

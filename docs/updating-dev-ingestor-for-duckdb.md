@@ -1,13 +1,17 @@
 # Updating dev-ingestor to write to DuckDB
 
 Status: implemented in `tools/dev-ingestor` (`duckdbsink.go`, with tests in
-`duckdbsink_test.go`), but not yet run against the real archive. Open
-questions 1–3 below still need checking against real S3 records.
+`duckdbsink_test.go`). A first test run against one hour of the archive loaded
+nothing, because the stream records' timestamp field is `Date`, not
+`DateMeasured` (see open question 1). That's fixed, and a whole object that
+can't be read now stops the catch-up instead of being marked done. Open
+questions 2 and 3 are still to decide.
 
 Details of the implementation:
 
-- The sink reads `BatteryId` and `DateMeasured` from each record. Go's JSON
-  decoding matches field names regardless of case, so camelCase works too.
+- The sink reads `BatteryId`, and `DateMeasured` or else `Date`, from each
+  record. Go's JSON decoding matches field names regardless of case, so
+  camelCase works too.
 - `--follow-kinesis` with `--duckdb` keeps its checkpoint in
   `<db>.kinesis-checkpoint.json`, separate from the day-file checkpoint, so
   switching modes never resumes from the other mode's position.
@@ -147,8 +151,10 @@ it records what was loaded.
 
 When `--duckdb` is given without `--since`, the default becomes the newest
 `arrival` in `s3_ingest_progress`, minus one hour. The current default, the
-Timescale backup time, doesn't apply to DuckDB. On an empty table, `--since` is
-required.
+Timescale backup time, doesn't apply to DuckDB. On an empty table, the
+catch-up starts from the beginning of the archive, so the first run loads
+everything and later runs pick up where the last one stopped. This is what
+`make ingest-sunvolt` relies on.
 
 ### Concurrency and DuckDB constraints
 
@@ -197,28 +203,32 @@ Use the existing fake S3 client with an in-memory DuckDB (`OpenDB(ctx, "")`):
 
 ## Open questions
 
-1. **Record format.** What does a record in `sunvolt-direct/` look like? The
-   design needs a battery ID and a measurement timestamp in every record. The
-   API entries already in `inverter_data` carry both, as PascalCase
-   `BatteryId` and `DateMeasured` (alongside `ReceivedDate`,
-   `DeviceSerialNumber` and about 120 other fields). If stream records have
-   the same shape, the sink can read the key straight from each record.
-   Confirm by inspecting one object (needs AWS credentials):
+1. **Record format (resolved).** Records come from two sources, and their
+   timestamp field differs:
 
-   ```sh
-   aws s3 ls s3://sunvolt-archive-ju8iphxzh6kf9tdg/sunvolt-direct/2026/12/07/00/
-   aws s3 cp s3://sunvolt-archive-ju8iphxzh6kf9tdg/sunvolt-direct/<key> - | head -c 2000
-   ```
+   | Source | Where it's stored | Battery ID | Measurement time |
+   |---|---|---|---|
+   | Sunvolt ARIES API (`api/inverterData`), loaded by sunvoltarchiver | the existing `inverter_data` rows, up to 2026-10-22 | `BatteryId` | `DateMeasured`, sub-second (`2026-10-14T22:00:30.2425589+00:00`) |
+   | Kinesis `sunvolt-direct-ingest`, backed up by Firehose to `sunvolt-direct/` in S3 | loaded by dev-ingestor | `BatteryId` | `Date`, whole seconds (`2026-12-07T00:59:33Z`) |
 
-2. **Same shape as the API?** If stream records differ from `api/inverterData`
-   entries, the two sources would overwrite each other's payloads for the same
-   `(battery_id, date_measured)`, leaving a mix of shapes in one column.
-   Options: store stream data in its own table (for example
-   `inverter_stream_data`), or add a `source` column to `inverter_data` and
-   make it part of the key. Decide this before writing any rows.
-3. **Timestamp precision.** If stream timestamps are finer than the API's,
-   records that should match may not collide on the primary key, and the
-   table gets near-duplicates.
+   The sink uses `DateMeasured` when it's present, and `Date` otherwise. The
+   stream records also have `ReceivedDate`, which is when Sunvolt received the
+   reading, not when it was measured. A sample object from 2026-12-07 00:00 UTC
+   had 67 records, all with the same 63 fields.
+
+2. **Same table?** The shapes differ (see the table above). Besides the
+   timestamp field, the API has about 120 fields and the stream 63, for
+   example `CurrentMode` versus `InverterMode` and `InterconnectionState`
+   versus a list in `InterconnectionStates`. In one table, `payload` holds
+   both shapes, and queries need things like
+   `coalesce(payload.DateMeasured, payload.Date)`. The alternative is a
+   separate table with the same columns, for example `inverter_stream_data`.
+   Decide this before loading the whole archive.
+3. **Near-duplicates.** API timestamps are sub-second and stream timestamps
+   are whole seconds, so the same reading from both sources gets two rows
+   rather than colliding on the primary key. This only matters where the
+   periods overlap: the API data runs to 2026-10-22, and when the S3 archive
+   starts is still to check.
 4. **Day files as well?** Should `--duckdb` also write the day files, so that
    ingest-replay keeps working from the same run? The sink interface makes a
    "tee" sink easy if so.
