@@ -42,14 +42,31 @@ CREATE TABLE IF NOT EXISTS s3_ingest_progress (
     ingested_at TIMESTAMPTZ NOT NULL
 );`
 
+// apiTimestampSlack allows for a stream timestamp (whole seconds) being rounded up from the API's
+// sub-second one for the same reading. Readings are about 30 s apart, so this never skips a different one.
+const apiTimestampSlack = time.Second
+
 // duckdbMemoryLimit caps DuckDB's memory. Its default, 80% of RAM, can take down the machine on large
 // writes; past the limit DuckDB spills to <db>.tmp next to the database file.
 const duckdbMemoryLimit = "4GB"
 
-const upsertInverterSQL = `
-INSERT INTO inverter_data (battery_id, date_measured, payload)
-VALUES (?, ?, ?::JSON::VARIANT)
-ON CONFLICT (battery_id, date_measured) DO UPDATE SET payload = excluded.payload`
+// upsertBatchSize is the most rows written by one upsert statement. One statement per batch rather than per
+// row is several times faster: each statement probes the primary-key index of a table with millions of rows.
+const upsertBatchSize = 500
+
+// upsertInverterSQL returns an upsert of n rows, each bound as (battery_id, date_measured, payload JSON).
+func upsertInverterSQL(n int) string {
+	var b strings.Builder
+	b.WriteString("INSERT INTO inverter_data (battery_id, date_measured, payload) VALUES ")
+	for i := range n {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("(?, ?, ?::JSON::VARIANT)")
+	}
+	b.WriteString(" ON CONFLICT (battery_id, date_measured) DO UPDATE SET payload = excluded.payload")
+	return b.String()
+}
 
 // A placeholder for a battery the system table doesn't know yet. sunvoltarchiver's -systems-only run
 // (make update-systems) fills in date_created and name for batteries the Sunvolt API lists.
@@ -84,6 +101,13 @@ type duckdbSink struct {
 	mutex sync.Mutex
 	// known holds battery IDs already present in, or added to, the system table.
 	known map[string]bool
+	// apiCoveredThrough is, per battery, the time of the last reading stored from the ARIES API. Stream
+	// records up to then (plus apiTimestampSlack) are skipped: the API already has those readings, with more
+	// fields, and its timestamps are sub-second where the stream's are whole seconds, so storing both would
+	// give two rows for one reading instead of an upsert.
+	apiCoveredThrough map[string]time.Time
+	// covered counts the stream records skipped for that reason.
+	covered int
 }
 
 func openDuckDBSink(ctx context.Context, log *slog.Logger, path string) (*duckdbSink, error) {
@@ -113,7 +137,11 @@ func openDuckDBSink(ctx context.Context, log *slog.Logger, path string) (*duckdb
 		}
 	}
 
-	s := &duckdbSink{db: db, log: log, known: map[string]bool{}}
+	s := &duckdbSink{db: db, log: log, known: map[string]bool{}, apiCoveredThrough: map[string]time.Time{}}
+	if err := s.loadAPICoverage(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	rows, err := db.QueryContext(ctx, `SELECT battery_id FROM system`)
 	if err != nil {
 		_ = db.Close()
@@ -135,7 +163,38 @@ func openDuckDBSink(ctx context.Context, log *slog.Logger, path string) (*duckdb
 	return s, nil
 }
 
+// loadAPICoverage reads, per battery, the time of the last reading stored from the ARIES API into
+// apiCoveredThrough. API rows are the ones whose payload has DateMeasured (stream records have Date).
+//
+// This is the last reading, not sunvoltarchiver's ingest_progress.completed_through: that is where its
+// last request window ended, typically a minute or more after the last reading, so stream readings in
+// between would be skipped although the API never had them.
+func (s *duckdbSink) loadAPICoverage(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT battery_id, max(date_measured) FROM inverter_data
+		WHERE payload.DateMeasured IS NOT NULL
+		GROUP BY battery_id`)
+	if err != nil {
+		return fmt.Errorf("read last API readings: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var last time.Time
+		if err := rows.Scan(&id, &last); err != nil {
+			return fmt.Errorf("read last API readings: %w", err)
+		}
+		s.apiCoveredThrough[id] = last
+	}
+	return rows.Err()
+}
+
 func (s *duckdbSink) Close() error {
+	s.mutex.Lock()
+	if s.covered > 0 {
+		s.log.Info("skipped stream records already covered by ARIES API data", "records", s.covered)
+	}
+	s.mutex.Unlock()
 	return s.db.Close()
 }
 
@@ -157,8 +216,8 @@ func (s *duckdbSink) Done(key string) bool {
 // record format is probably not what recordKey expects, and marking the object done would mean a fixed
 // version skips it.
 func (s *duckdbSink) StoreObject(key string, arrival time.Time, records [][]byte) error {
-	return s.store(arrival, records, func(tx *sql.Tx, stored int) error {
-		if stored == 0 && len(records) > 0 {
+	return s.store(arrival, records, func(tx *sql.Tx, stored, readable int) error {
+		if readable == 0 && len(records) > 0 {
 			return fmt.Errorf("s3 object %s: none of its %d records has a battery ID and measurement time; "+
 				"has the record format changed? first record: %.300s", key, len(records), records[0])
 		}
@@ -195,9 +254,14 @@ func (s *duckdbSink) NewestArrival(ctx context.Context) (time.Time, error) {
 }
 
 // store upserts records into inverter_data, adds placeholder system rows for unknown batteries, and runs
-// then (if not nil) with the number of rows stored, all in one transaction. Records without a battery ID or
-// measurement time are skipped.
-func (s *duckdbSink) store(arrival time.Time, records [][]byte, then func(tx *sql.Tx, stored int) error) error {
+// then (if not nil), all in one transaction. then gets the number of rows stored, and the number of records
+// that had a battery ID and measurement time (stored, or skipped as covered by API data). Records without a
+// battery ID or measurement time are skipped.
+func (s *duckdbSink) store(
+	arrival time.Time,
+	records [][]byte,
+	then func(tx *sql.Tx, stored, readable int) error,
+) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
@@ -207,25 +271,41 @@ func (s *duckdbSink) store(arrival time.Time, records [][]byte, then func(tx *sq
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	upsert, err := tx.Prepare(upsertInverterSQL)
-	if err != nil {
-		return fmt.Errorf("prepare insert: %w", err)
+	type rowKey struct {
+		batteryID string
+		measured  time.Time
 	}
-	defer upsert.Close()
-
-	var stored, skipped int
-	var added []string
+	type row struct {
+		rowKey
+		record []byte
+	}
+	var (
+		rows                       []row
+		index                      = map[rowKey]int{}
+		skipped, covered, readable int
+		added                      []string
+	)
 	for _, record := range records {
 		var k recordKey
 		if err := json.Unmarshal(record, &k); err != nil || k.BatteryID == "" || k.measured().IsZero() {
 			skipped++
 			continue
 		}
+		readable++
 		measured := k.measured().UTC()
-		if _, err := upsert.Exec(k.BatteryID, measured, string(record)); err != nil {
-			return fmt.Errorf("insert record for %s at %s: %w", k.BatteryID, measured.Format(time.RFC3339), err)
+		if last, ok := s.apiCoveredThrough[k.BatteryID]; ok && !measured.After(last.Add(apiTimestampSlack)) {
+			covered++
+			continue
 		}
-		stored++
+		// One statement can't update the same row twice, so a repeated key keeps only its last record, as
+		// row-by-row upserts would.
+		key := rowKey{k.BatteryID, measured}
+		if i, ok := index[key]; ok {
+			rows[i].record = record
+			continue
+		}
+		index[key] = len(rows)
+		rows = append(rows, row{key, record})
 
 		if !s.known[k.BatteryID] && !slices.Contains(added, k.BatteryID) {
 			if _, err := tx.Exec(insertPlaceholderSystemSQL, k.BatteryID); err != nil {
@@ -234,13 +314,24 @@ func (s *duckdbSink) store(arrival time.Time, records [][]byte, then func(tx *sq
 			added = append(added, k.BatteryID)
 		}
 	}
+
+	for batch := range slices.Chunk(rows, upsertBatchSize) {
+		args := make([]any, 0, 3*len(batch))
+		for _, r := range batch {
+			args = append(args, r.batteryID, r.measured, string(r.record))
+		}
+		if _, err := tx.Exec(upsertInverterSQL(len(batch)), args...); err != nil {
+			return fmt.Errorf("insert %d records: %w", len(batch), err)
+		}
+	}
+	stored := len(rows)
 	if skipped > 0 {
 		s.log.Warn("skipped records with no battery ID or measurement time",
 			"skipped", skipped, "stored", stored, "arrival", arrival)
 	}
 
 	if then != nil {
-		if err := then(tx, stored); err != nil {
+		if err := then(tx, stored, readable); err != nil {
 			return err
 		}
 	}
@@ -248,6 +339,7 @@ func (s *duckdbSink) store(arrival time.Time, records [][]byte, then func(tx *sq
 		return fmt.Errorf("commit: %w", err)
 	}
 
+	s.covered += covered
 	// Only after the commit, so a rolled-back placeholder is added again next time.
 	for _, id := range added {
 		s.known[id] = true

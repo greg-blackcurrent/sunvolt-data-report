@@ -75,6 +75,9 @@ func catchUpFromS3(
 		copied  int
 		records int
 		skipped int
+		// upTo is the latest arrival hour among the objects copied so far. Objects are fetched in parallel,
+		// so a few earlier ones may still be in flight.
+		upTo time.Time
 	)
 
 	group, gctx := errgroup.WithContext(ctx)
@@ -125,8 +128,12 @@ listing:
 				defer mutex.Unlock()
 				copied++
 				records += n
+				if arrival.After(upTo) {
+					upTo = arrival
+				}
 				if copied%50 == 0 {
-					log.Info("S3 catch-up progress", "objects", copied, "records", records)
+					log.Info("S3 catch-up progress", "objects", copied, "records", records,
+						"upTo", upTo.Format("2006-01-02 15:00Z"))
 				}
 				return nil
 			})

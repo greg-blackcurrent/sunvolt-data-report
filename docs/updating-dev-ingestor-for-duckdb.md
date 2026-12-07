@@ -224,11 +224,25 @@ Use the existing fake S3 client with an in-memory DuckDB (`OpenDB(ctx, "")`):
    `coalesce(payload.DateMeasured, payload.Date)`. The alternative is a
    separate table with the same columns, for example `inverter_stream_data`.
    Decide this before loading the whole archive.
-3. **Near-duplicates.** API timestamps are sub-second and stream timestamps
-   are whole seconds, so the same reading from both sources gets two rows
-   rather than colliding on the primary key. This only matters where the
-   periods overlap: the API data runs to 2026-10-22, and when the S3 archive
-   starts is still to check.
+3. **Near-duplicates (resolved).** API timestamps are sub-second and stream
+   timestamps are whole seconds, so the same reading from both sources would
+   get two rows instead of colliding on the primary key. The periods do
+   overlap: the S3 archive starts on 2026-10-22 around 04:00 UTC, and the API
+   data runs to between 07:15 and 13:04 UTC that day, depending on the
+   battery.
+
+   The sink skips any stream record that isn't more than one second after
+   that battery's last API reading (`max(date_measured)` over rows whose
+   payload has `DateMeasured`). The one second allows for the stream rounding
+   a timestamp up. A first version cut off at sunvoltarchiver's
+   `ingest_progress.completed_through` instead. That's where its last request
+   window ended, a median of 92 seconds after the last reading, so it skipped
+   about three real readings per battery. The objects loaded by that version
+   were reprocessed.
+
+   Once stream data takes over, run sunvoltarchiver only with
+   `-systems-only`. Fetching more API inverter data would create the same
+   near-duplicates the other way round.
 4. **Day files as well?** Should `--duckdb` also write the day files, so that
    ingest-replay keeps working from the same run? The sink interface makes a
    "tee" sink easy if so.

@@ -220,3 +220,107 @@ func TestDuckDBSinkRejectsUnreadableObject(t *testing.T) {
 		t.Error("unreadable object marked done")
 	}
 }
+
+func TestDuckDBSinkSkipsRecordsCoveredByAPI(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/test.duckdb"
+
+	// sunvoltarchiver stored API readings for BAT-1 up to 13:00:00.25, and its request window ran on to
+	// 13:02. Only the readings themselves count as covered.
+	setup, err := openDuckDBSink(ctx, testLog, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = setup.db.Exec(`
+		CREATE TABLE ingest_progress (battery_id TEXT PRIMARY KEY, completed_through TIMESTAMPTZ NOT NULL);
+		INSERT INTO ingest_progress VALUES ('BAT-1', '2026-10-22T13:02:00Z');
+		INSERT INTO system (battery_id) VALUES ('BAT-1');
+		INSERT INTO inverter_data VALUES
+			('BAT-1', '2026-10-22T12:59:30.25Z', '{"BatteryId":"BAT-1","DateMeasured":"2026-10-22T12:59:30.25Z"}'::JSON::VARIANT),
+			('BAT-1', '2026-10-22T13:00:00.25Z', '{"BatteryId":"BAT-1","DateMeasured":"2026-10-22T13:00:00.25Z"}'::JSON::VARIANT);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sink, err := openDuckDBSink(ctx, testLog, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	records := [][]byte{
+		[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T13:00:00Z"}`), // the last API reading, truncated
+		[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T13:00:01Z"}`), // the same reading, rounded up
+		[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T13:00:30Z"}`), // after the last API reading
+		[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T13:01:00Z"}`), // inside the request window: kept
+		[]byte(`{"BatteryId":"BAT-2","Date":"2026-10-22T12:00:00Z"}`), // no API data for BAT-2
+	}
+	if err := sink.StoreObject("a", time.Now(), records); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	r, err := sink.db.Query(`
+		SELECT battery_id || ' ' || strftime(date_measured AT TIME ZONE 'UTC', '%H:%M:%S')
+		FROM inverter_data WHERE payload.Date IS NOT NULL ORDER BY battery_id, date_measured`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for r.Next() {
+		var x string
+		if err := r.Scan(&x); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, x)
+	}
+	if diff := cmp.Diff([]string{"BAT-1 13:00:30", "BAT-1 13:01:00", "BAT-2 12:00:00"}, got); diff != "" {
+		t.Error(diff)
+	}
+
+	// An object made up entirely of covered records is fine: it's marked done, not treated as unreadable.
+	covered := [][]byte{[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T06:00:00Z"}`)}
+	if err := sink.StoreObject("b", time.Now(), covered); err != nil {
+		t.Fatalf("all-covered object: %v", err)
+	}
+	if !sink.Done("b") {
+		t.Error("all-covered object not marked done")
+	}
+}
+
+func TestDuckDBSinkBatches(t *testing.T) {
+	ctx := context.Background()
+	sink, err := openDuckDBSink(ctx, testLog, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	// More records than one upsert batch, plus a key repeated in the same object: the last record wins.
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var records [][]byte
+	for i := range upsertBatchSize*2 + 7 {
+		ts := base.Add(time.Duration(i) * time.Second).Format(time.RFC3339)
+		records = append(records, []byte(`{"BatteryId":"BAT-1","Date":"`+ts+`","v":1}`))
+	}
+	records = append(records, []byte(`{"BatteryId":"BAT-1","Date":"`+base.Format(time.RFC3339)+`","v":2}`))
+	if err := sink.StoreObject("k", time.Now(), records); err != nil {
+		t.Fatal(err)
+	}
+
+	var n, v, progress int
+	err = sink.db.QueryRow(`
+		SELECT (SELECT count(*) FROM inverter_data),
+		       (SELECT payload.v::INT FROM inverter_data WHERE date_measured = ?),
+		       (SELECT records FROM s3_ingest_progress WHERE s3_key = 'k')`, base).Scan(&n, &v, &progress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := upsertBatchSize*2 + 7; n != want || progress != want {
+		t.Errorf("rows = %d, progress records = %d; want %d", n, progress, want)
+	}
+	if v != 2 {
+		t.Errorf("repeated key kept v=%d, want the last record's 2", v)
+	}
+}
