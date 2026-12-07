@@ -1,0 +1,250 @@
+// dev-ingestor copies production telemetry (Sunvolt, bcedge) into local day files, so a local or devbox
+// database can be caught up with real data and then kept live. It is the only part of that setup which needs
+// AWS credentials; ingest-replay (cs/legacy/BCPortal.IngestPipeline.Console) reads the files and writes them
+// to the database.
+//
+// It first catches up from the S3 Firehose archive, which doesn't touch the production stream. With
+// --follow-kinesis it then tails the Kinesis stream itself, which has no Firehose buffering delay.
+//
+// Files are written to <dir>/<source>/<yyyy-mm-dd>.jsonl, one raw record per line, by UTC arrival day.
+// See docs/plans/livedb-plan.md.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kinesis"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"golang.org/x/sync/errgroup"
+)
+
+const usage = `usage: dev-ingestor <sunvolt|bcedge|all> [flags]
+
+Copies production telemetry into <dir>/<source>/<yyyy-mm-dd>.jsonl: S3 catch-up first, then (with
+--follow-kinesis) a live tail of the Kinesis stream. Needs AWS credentials.
+
+Flags:
+`
+
+type options struct {
+	since         time.Time
+	until         time.Time
+	dir           string
+	parallel      int
+	keepDays      int
+	followKinesis bool
+}
+
+func main() {
+	err := run(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "dev-ingestor:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	fs := flag.NewFlagSet("dev-ingestor", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), usage)
+		fs.PrintDefaults()
+	}
+
+	backupsDir := os.Getenv("BACKUPS_DIR")
+	if backupsDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		backupsDir = filepath.Join(home, "blackcurrent", "backups")
+	}
+
+	since := fs.String("since", "",
+		"start of the S3 catch-up (UTC unless an offset is given; default: the time of the backup at\n"+
+			"$BACKUPS_DIR/timescale/latest, minus 1h)")
+	until := fs.String("until", "", "end of the S3 catch-up (default: now). Not allowed with --follow-kinesis")
+	dir := fs.String("dir", filepath.Join(backupsDir, "ingest"), "output directory ($BACKUPS_DIR/ingest)")
+	parallel := fs.Int("parallel", 8, "S3 objects to fetch at once")
+	keepDays := fs.Int("keep-days", 3, "delete day files older than this many days")
+	followKinesis := fs.Bool("follow-kinesis", false, "after the S3 catch-up, tail the Kinesis stream until stopped")
+
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fs.Usage()
+		return flag.ErrHelp
+	}
+	srcs, err := parseSources(args[0])
+	if err != nil {
+		fs.Usage()
+		return err
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if *parallel < 1 || *keepDays < 1 {
+		return errors.New("--parallel and --keep-days must be at least 1")
+	}
+	if *until != "" && *followKinesis {
+		return errors.New("--until can't be used with --follow-kinesis")
+	}
+
+	opt := options{
+		dir:           *dir,
+		parallel:      *parallel,
+		keepDays:      *keepDays,
+		followKinesis: *followKinesis,
+		until:         time.Now().UTC(),
+	}
+	if *since != "" {
+		if opt.since, err = parseTime(*since); err != nil {
+			return fmt.Errorf("--since: %w", err)
+		}
+	} else {
+		backupTime, err := latestBackupTime(filepath.Join(backupsDir, "timescale", "latest"))
+		if err != nil {
+			return fmt.Errorf("%w; pass --since", err)
+		}
+		opt.since = backupTime.Add(-time.Hour)
+	}
+	if *until != "" {
+		if opt.until, err = parseTime(*until); err != nil {
+			return fmt.Errorf("--until: %w", err)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("load aws config: %w", err)
+	}
+	s3Client := s3.NewFromConfig(cfg)
+	kinesisClient := kinesis.NewFromConfig(cfg)
+
+	group, ctx := errgroup.WithContext(ctx)
+	for _, src := range srcs {
+		group.Go(func() error {
+			log := slog.Default().With("source", src.name)
+			err := runSource(ctx, log, src, opt, s3Client, kinesisClient)
+			if err != nil {
+				return fmt.Errorf("%s: %w", src.name, err)
+			}
+			return nil
+		})
+	}
+	err = group.Wait()
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func runSource(
+	ctx context.Context,
+	log *slog.Logger,
+	src source,
+	opt options,
+	s3Client s3API,
+	kinesisClient kinesisAPI,
+) error {
+	dir := filepath.Join(opt.dir, src.name)
+	files, err := newDayWriter(dir)
+	if err != nil {
+		return err
+	}
+	defer files.Close()
+
+	if err := files.DeleteOlderThan(opt.keepDays, time.Now()); err != nil {
+		return err
+	}
+
+	checkpoints, err := loadCheckpointStore(filepath.Join(dir, ".kinesis-checkpoint.json"))
+	if err != nil {
+		return err
+	}
+
+	// A checkpoint still inside the stream's retention means a previous run was following Kinesis: resume
+	// from it, as S3 has nothing newer. An older checkpoint is useless (the records have expired), so catch
+	// up from S3 again and start Kinesis afresh.
+	var startAt time.Time
+	if opt.followKinesis && checkpoints.Usable(time.Now()) {
+		log.Info("resuming kinesis from checkpoint; skipping S3 catch-up",
+			"checkpointUpdated", checkpoints.UpdatedAt())
+	} else {
+		if !checkpoints.Empty() {
+			log.Info("kinesis checkpoint is too old to resume from; discarding it",
+				"checkpointUpdated", checkpoints.UpdatedAt())
+			if err := checkpoints.Reset(); err != nil {
+				return err
+			}
+		}
+
+		state, err := loadS3State(filepath.Join(dir, ".state.json"))
+		if err != nil {
+			return err
+		}
+		bucket, err := src.resolveBucket(ctx, s3Client)
+		if err != nil {
+			return err
+		}
+		newest, err := catchUpFromS3(ctx, log, s3Client, bucket, src, opt, state, files)
+		if err != nil {
+			return err
+		}
+
+		// Kinesis starts before the newest S3 object arrived, by more than the Firehose buffer, so it
+		// re-reads anything that was still sitting in the buffer. The overlap is harmless: ingest-replay's
+		// upserts are idempotent.
+		startAt = opt.since
+		if !newest.IsZero() {
+			startAt = newest.Add(-(src.buffer + 5*time.Minute))
+		}
+	}
+
+	if !opt.followKinesis {
+		return nil
+	}
+	return followKinesis(ctx, log, kinesisClient, src, startAt, checkpoints, files, opt.keepDays)
+}
+
+// latestBackupTime reads the time from the name of the Timescale backup that `latest` points to, e.g.
+// timescale-20261127T152024Z.dump (see scripts/download-backups).
+func latestBackupTime(latest string) (time.Time, error) {
+	target, err := os.Readlink(latest)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("no downloaded Timescale backup to start from: %w", err)
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(target), "timescale-"), ".dump")
+	t, err := time.Parse("20060102T150405Z", name)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("can't read the backup time from %q: %w", target, err)
+	}
+	return t, nil
+}
+
+// parseTime accepts RFC 3339, or a date or date-time without an offset, which is taken as UTC.
+func parseTime(s string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("can't parse %q; use e.g. 2026-11-29T04:00 (UTC) or RFC 3339", s)
+}
