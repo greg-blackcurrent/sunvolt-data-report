@@ -139,7 +139,7 @@ func TestIngest(t *testing.T) {
 	var payload string
 	var dm time.Time
 	err = db.QueryRowContext(ctx,
-		`SELECT date_measured, payload FROM inverter_data WHERE battery_id = 'BAT-1' ORDER BY date_measured LIMIT 1`).
+		`SELECT date_measured, payload::JSON::VARCHAR FROM inverter_data WHERE battery_id = 'BAT-1' ORDER BY date_measured LIMIT 1`).
 		Scan(&dm, &payload)
 	if err != nil {
 		t.Fatalf("select: %v", err)

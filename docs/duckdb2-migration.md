@@ -21,8 +21,9 @@ Source file: `s3://sunvolt-archive-ju8iphxzh6kf9tdg/sunvolt-2026-10-22.duckdb`
 
 - DuckDB CLI v2.0.1 (`duckdb --version`)
 - AWS CLI with read and write access to the `sunvolt-archive-ju8iphxzh6kf9tdg` bucket
-- At least 3× the file size in free disk (about 50 GB for the 16 GB file): the
-  original, the copy, and working space while the column type is rewritten
+- At least 5× the file size in free disk (about 80 GB for the 16 GB file): the
+  original (16 GB), the new file (16 GB or more), and the spill folder, which
+  reached 36 GB during the type change
 - Enough free memory for the cap set in step 2 (8 GB) plus some headroom.
   Check with `free -h`.
 
@@ -58,7 +59,9 @@ Then:
 SET memory_limit = '8GB';
 SET threads = 4;
 SET preserve_insertion_order = false;
-SET temp_directory = '/path/with/free/space/duckdb_tmp';
+-- Spill to a folder in the project dir. It must be on a real disk: if it were
+-- under a tmpfs /tmp, spilled data would still use RAM.
+SET temp_directory = 'duckdb_tmp';
 
 ATTACH 'sunvolt-2026-10-22.duckdb'    AS old (READ_ONLY);
 ATTACH 'sunvolt-2026-10-22-v2.duckdb' AS new;
@@ -77,6 +80,50 @@ ALTER TABLE new.inverter_data
 
 CHECKPOINT new;
 ```
+
+With the 8 GB cap, expect this to take 20 minutes or more for the 16 GB file.
+Most of the time goes on the `ALTER` and the final `CHECKPOINT`. DuckDB shows
+no progress for these steps. You can see it working by watching the new file
+and `duckdb_tmp` grow.
+
+The new file won't be smaller than the original, even if `VARIANT` stores the
+data more compactly. The `ALTER` writes the new column before freeing the old
+text blocks, and DuckDB keeps freed blocks as free space in the file rather
+than shrinking it. To check, run `FROM pragma_database_size();` and compare
+`used_blocks` with `free_blocks`. For a compact file, `COPY FROM DATABASE` the
+result into another new file.
+
+When the run has finished, delete the spill folder: `rm -rf duckdb_tmp`.
+
+## 2b. Compact
+
+The converted file is about the same size as the original (16 GB), but most of
+it is free space left by the old text column. On the 2026-10-22 file,
+`pragma_database_size()` reported 8,825 used and 57,023 free blocks (256 KiB
+each), so only about 2.2 GB of the 16 GB was data.
+
+DuckDB has no `VACUUM` that shrinks a file. To reclaim the space, copy the
+database into another new file. Run this in a fresh `duckdb` session, with the
+same `systemd-run` wrapper and `SET` lines as step 2:
+
+```sql
+ATTACH 'sunvolt-2026-10-22-v2.duckdb'         AS src (READ_ONLY);
+ATTACH 'sunvolt-2026-10-22-v2-compact.duckdb' AS dst;
+COPY FROM DATABASE src TO dst;
+CHECKPOINT dst;
+```
+
+This is much lighter than step 2: there's no `ALTER`, so nothing is rewritten
+in place. Run the step 3 checks against the compact file (attach it as `new`),
+then swap the files:
+
+```sh
+mv sunvolt-2026-10-22-v2.duckdb         sunvolt-2026-10-22-v2-uncompacted.duckdb
+mv sunvolt-2026-10-22-v2-compact.duckdb sunvolt-2026-10-22-v2.duckdb
+```
+
+Delete `sunvolt-2026-10-22-v2-uncompacted.duckdb` once you're happy with the
+compact file.
 
 ## 3. Verify
 
@@ -99,11 +146,22 @@ SELECT 'ingest_progress',
 -- The schema should show payload VARIANT and the primary key still in place.
 SELECT sql FROM duckdb_tables() WHERE database_name = 'new';
 
--- Spot-check that payload fields can be read directly.
-SELECT battery_id, date_measured, payload.dateMeasured
+-- Spot-check that payload fields can be read directly. Field names are
+-- case-sensitive and the payload uses PascalCase: payload.dateMeasured
+-- returns NULL, payload.DateMeasured works.
+SELECT battery_id, date_measured, payload.DateMeasured, payload.BatteryId
 FROM new.inverter_data
 LIMIT 5;
+
+-- Expect 0.
+SELECT count(*) FROM new.inverter_data WHERE payload IS NULL;
 ```
+
+Field values come back as `VARIANT`. Cast them to read them as ordinary types,
+for example `payload.StateOfCharge::DOUBLE`. `DateMeasured` is stored as a
+string, so convert it with `::TIMESTAMPTZ` when you need a timestamp. Object
+keys are stored in sorted order, so `payload::JSON` reorders keys compared
+with the original text.
 
 ## 4. Upload
 
@@ -117,51 +175,35 @@ aws s3 cp sunvolt-2026-10-22-v2.duckdb \
 Delete or replace `sunvolt-2026-10-22.duckdb` in S3 only after every reader of
 the archive has moved to DuckDB 2.
 
-## 5. Update the archiver (`tools/sunvoltarchiver`)
+## 5. The archiver (`tools/sunvoltarchiver`)
 
-Make these changes before the archiver runs against the converted file.
-Otherwise it fails when it opens the file.
+The archiver has already been updated for DuckDB 2. Older builds, which use
+the DuckDB 1.4 driver, cannot open the converted file. The changes:
 
-1. Switch the driver in `main.go`:
+- **Driver:** `github.com/duckdb/duckdb-go/v2` v2.20001.0, pinned in the
+  archiver's own `go.mod`.
+- **Schema:** `createInverterTableSQL` declares `payload VARIANT`.
+- **Insert:** the `inverter_data` insert casts the raw JSON text with
+  `?::JSON::VARIANT`. Without the cast, the text would be stored as a single
+  VARIANT string rather than as structured JSON.
+- **Reading payloads in Go:** the driver returns DuckDB's `JSON` type as a
+  `map[string]any`, not a string. To scan into a `string`, cast to `VARCHAR`:
 
-   ```go
-   _ "github.com/duckdb/duckdb-go/v2"
-   ```
+  ```sql
+  SELECT date_measured, payload::JSON::VARCHAR FROM inverter_data ...
+  ```
 
-   The archiver has no `go.mod` of its own yet. Add one and pin the driver:
+- **Flags:** `-db <path>` chooses the database file (default
+  `sunvolt.duckdb`). `-systems-only` refreshes the `system` table without
+  ingesting inverter data.
 
-   ```sh
-   cd tools/sunvoltarchiver
-   go mod init <module path>
-   go get github.com/duckdb/duckdb-go/v2@v2.20001.0
-   go mod tidy
-   ```
+To refresh the system table in the converted file, put the Sunvolt credentials
+in `tools/sunvoltarchiver/local.env` (copy `local.env.sample`), then from the
+project root run:
 
-2. Change the column type in `createInverterTableSQL`:
-
-   ```sql
-   payload       VARIANT,
-   ```
-
-3. Cast the inserted JSON text in the `inverter_data` insert:
-
-   ```sql
-   INSERT INTO inverter_data (battery_id, date_measured, payload)
-   VALUES (?, ?, ?::JSON::VARIANT)
-   ON CONFLICT (battery_id, date_measured) DO UPDATE SET payload = excluded.payload
-   ```
-
-4. Read `payload` as text wherever Go scans it into a `string`, as the test in
-   `main_test.go` does:
-
-   ```sql
-   SELECT date_measured, payload::JSON FROM inverter_data ...
-   ```
-
-   The cast output is normalised JSON, so a test that compares raw strings may
-   need to compare parsed JSON instead.
-
-5. Run the tests: `go test ./...`
+```sh
+make update-systems
+```
 
 ## Querying `VARIANT` payloads
 
@@ -172,6 +214,6 @@ SELECT payload.someField FROM inverter_data;
 -- Cast a field to a concrete type
 SELECT payload.someField::DOUBLE FROM inverter_data;
 
--- Back to JSON text
+-- Back to JSON (from Go, add ::VARCHAR to scan it into a string)
 SELECT payload::JSON FROM inverter_data;
 ```

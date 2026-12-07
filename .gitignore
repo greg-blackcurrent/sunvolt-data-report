@@ -2,3 +2,6 @@ sunvolt-2026-10-22.duckdb
 sunvolt-2026-10-22-v2.duckdb
 .idea
 
+duckdb_tmp/
+local.env
+sunvolt-*.duckdb

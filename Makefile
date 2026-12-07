@@ -1,0 +1,7 @@
+DB       ?= sunvolt-2026-10-22-v2.duckdb
+ENV_FILE ?= tools/sunvoltarchiver/local.env
+
+.PHONY: update-systems
+update-systems: ## Refresh the system table from the Sunvolt API (no inverter data)
+	set -a && . ./$(ENV_FILE) && set +a && \
+		cd tools/sunvoltarchiver && go run . -systems-only -db $(CURDIR)/$(DB)

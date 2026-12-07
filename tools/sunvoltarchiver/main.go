@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -15,10 +16,14 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/marcboeker/go-duckdb/v2"
+	_ "github.com/duckdb/duckdb-go/v2"
 )
 
 func main() {
+	systemsOnly := flag.Bool("systems-only", false, "update the system table only; do not ingest inverter data")
+	dbPath := flag.String("db", defaultDBPath, "DuckDB database file; created if it does not exist")
+	flag.Parse()
+
 	ctx := context.Background()
 
 	cfg, err := ConfigFromEnv()
@@ -26,7 +31,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	db, err := OpenDB(ctx, dbPath)
+	db, err := OpenDB(ctx, *dbPath)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -40,6 +45,10 @@ func main() {
 	}
 	if len(systems) == 0 {
 		log.Fatal("no systems found")
+	}
+	if *systemsOnly {
+		log.Printf("updated %d systems", len(systems))
+		return
 	}
 
 	// Ingest newest systems first.
@@ -83,14 +92,14 @@ const defaultBaseURL = "https://api.enterprise.sunvolt.co.nz/ARIES/"
 // e.g. 2026-10-22T09:00:00.000Z.
 const sunvoltTimeLayout = "2006-01-02T15:04:05.000Z"
 
-// dbPath is the DuckDB database file. It is created if it does not exist.
-const dbPath = "sunvolt.duckdb"
+// defaultDBPath is the DuckDB database file used when -db is not given.
+const defaultDBPath = "sunvolt.duckdb"
 
 const createInverterTableSQL = `
 CREATE TABLE IF NOT EXISTS inverter_data (
     battery_id    TEXT        NOT NULL,
     date_measured TIMESTAMPTZ NOT NULL,
-    payload       TEXT,
+    payload       VARIANT,
     PRIMARY KEY (battery_id, date_measured)
 );`
 
@@ -113,7 +122,7 @@ CREATE TABLE IF NOT EXISTS ingest_progress (
 );`
 
 // recordHeader is the only part of a response entry we parse: the measurement
-// timestamp used in the primary key. The rest of the entry is stored verbatim.
+// timestamp used in the primary key. The whole entry is stored as a VARIANT.
 type recordHeader struct {
 	DateMeasured time.Time `json:"dateMeasured"`
 }
@@ -181,8 +190,8 @@ const maxRetries = 5
 const defaultBackoff = 60 * time.Second
 
 // Ingest pulls inverter data for batteryID from start up to now, in windows of
-// hoursPerRequest hours (defaults to 4 when <= 0), storing each record's raw
-// JSON payload. Existing (battery_id, date_measured) rows are overwritten.
+// hoursPerRequest hours (defaults to 4 when <= 0), storing each record's JSON
+// payload as a VARIANT. Existing (battery_id, date_measured) rows are overwritten.
 //
 // After each window is durably stored, the ingest_progress cursor is advanced
 // to that window's end in the same transaction, so a failure part-way through
@@ -240,7 +249,7 @@ func Ingest(
 	return nil
 }
 
-// storeWindow upserts a window's raw JSON entries into inverter_data and
+// storeWindow upserts a window's JSON entries into inverter_data and
 // advances the ingest cursor to windowEnd, atomically in one transaction. The
 // cursor is advanced even when the window is empty, so gaps with no data are
 // not re-fetched on resume.
@@ -254,7 +263,7 @@ func storeWindow(ctx context.Context, db *sql.DB, batteryID string, windowEnd ti
 	if len(entries) > 0 {
 		stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO inverter_data (battery_id, date_measured, payload)
-			VALUES (?, ?, ?)
+			VALUES (?, ?, ?::JSON::VARIANT)
 			ON CONFLICT (battery_id, date_measured) DO UPDATE SET payload = excluded.payload`)
 		if err != nil {
 			return fmt.Errorf("prepare insert: %w", err)
