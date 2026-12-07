@@ -1,0 +1,236 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/duckdb/duckdb-go/v2"
+)
+
+// The inverter_data and system tables are shared with sunvoltarchiver and must match its DDL
+// (tools/sunvoltarchiver/main.go).
+const createInverterTableSQL = `
+CREATE TABLE IF NOT EXISTS inverter_data (
+    battery_id    TEXT        NOT NULL,
+    date_measured TIMESTAMPTZ NOT NULL,
+    payload       VARIANT,
+    PRIMARY KEY (battery_id, date_measured)
+);`
+
+const createSystemTableSQL = `
+CREATE TABLE IF NOT EXISTS system (
+    battery_id   TEXT NOT NULL,
+    date_created TIMESTAMPTZ,
+    name         TEXT,
+    PRIMARY KEY (battery_id)
+);`
+
+// s3_ingest_progress records each Firehose object loaded into the database. It is written in the same
+// transaction as the object's rows, so an object is either fully loaded and marked done, or neither.
+const createS3ProgressTableSQL = `
+CREATE TABLE IF NOT EXISTS s3_ingest_progress (
+    s3_key      TEXT        NOT NULL PRIMARY KEY,
+    arrival     TIMESTAMPTZ NOT NULL,
+    records     INTEGER     NOT NULL,
+    ingested_at TIMESTAMPTZ NOT NULL
+);`
+
+// duckdbMemoryLimit caps DuckDB's memory. Its default, 80% of RAM, can take down the machine on large
+// writes; past the limit DuckDB spills to <db>.tmp next to the database file.
+const duckdbMemoryLimit = "4GB"
+
+const upsertInverterSQL = `
+INSERT INTO inverter_data (battery_id, date_measured, payload)
+VALUES (?, ?, ?::JSON::VARIANT)
+ON CONFLICT (battery_id, date_measured) DO UPDATE SET payload = excluded.payload`
+
+// A placeholder for a battery the system table doesn't know yet. sunvoltarchiver's -systems-only run
+// (make update-systems) fills in date_created and name for batteries the Sunvolt API lists.
+const insertPlaceholderSystemSQL = `
+INSERT INTO system (battery_id) VALUES (?) ON CONFLICT (battery_id) DO NOTHING`
+
+// recordKey is the part of a Sunvolt record that becomes the inverter_data primary key. encoding/json
+// matches field names case-insensitively, so this reads BatteryId/DateMeasured as well as camelCase.
+type recordKey struct {
+	BatteryID    string    `json:"batteryId"`
+	DateMeasured time.Time `json:"dateMeasured"`
+}
+
+// duckdbSink loads Sunvolt records into the inverter_data table. It is safe for concurrent use; writes are
+// serialised, as DuckDB has a single writer.
+type duckdbSink struct {
+	db  *sql.DB
+	log *slog.Logger
+
+	mutex sync.Mutex
+	// known holds battery IDs already present in, or added to, the system table.
+	known map[string]bool
+}
+
+func openDuckDBSink(ctx context.Context, log *slog.Logger, path string) (*duckdbSink, error) {
+	db, err := sql.Open("duckdb", path)
+	if err != nil {
+		return nil, fmt.Errorf("open duckdb %q: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		if strings.Contains(err.Error(), "Could not set lock") {
+			return nil, fmt.Errorf("open duckdb %q: another process has it open "+
+				"(sunvoltarchiver, make update-systems or a duckdb shell?): %w", path, err)
+		}
+		return nil, fmt.Errorf("open duckdb %q: %w", path, err)
+	}
+	ddl := []string{
+		"SET memory_limit = '" + duckdbMemoryLimit + "'",
+		createInverterTableSQL,
+		createSystemTableSQL,
+		createS3ProgressTableSQL,
+	}
+	for _, stmt := range ddl {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set up duckdb %q: %w", path, err)
+		}
+	}
+
+	s := &duckdbSink{db: db, log: log, known: map[string]bool{}}
+	rows, err := db.QueryContext(ctx, `SELECT battery_id FROM system`)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("read systems: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("read systems: %w", err)
+		}
+		s.known[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("read systems: %w", err)
+	}
+	return s, nil
+}
+
+func (s *duckdbSink) Close() error {
+	return s.db.Close()
+}
+
+// Done reports whether the S3 object has already been loaded.
+func (s *duckdbSink) Done(key string) bool {
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM s3_ingest_progress WHERE s3_key = ?`, key).Scan(&n)
+	if err != nil {
+		// Loading it again is harmless (the upserts are idempotent), so don't fail the catch-up over this.
+		s.log.Warn("check s3 progress; loading the object again", "key", key, "error", err)
+		return false
+	}
+	return n > 0
+}
+
+// StoreObject loads one S3 object's records and marks its key done, in one transaction.
+func (s *duckdbSink) StoreObject(key string, arrival time.Time, records [][]byte) error {
+	return s.store(arrival, records, func(tx *sql.Tx, stored int) error {
+		_, err := tx.Exec(`
+			INSERT INTO s3_ingest_progress (s3_key, arrival, records, ingested_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT (s3_key) DO UPDATE SET
+				arrival = excluded.arrival, records = excluded.records, ingested_at = excluded.ingested_at`,
+			key, arrival.UTC(), stored, time.Now().UTC())
+		if err != nil {
+			return fmt.Errorf("mark s3 object %s done: %w", key, err)
+		}
+		return nil
+	})
+}
+
+// Append loads records from Kinesis.
+func (s *duckdbSink) Append(arrival time.Time, records [][]byte) error {
+	return s.store(arrival, records, nil)
+}
+
+// DeleteOlderThan does nothing: the database keeps all history.
+func (s *duckdbSink) DeleteOlderThan(int, time.Time) error {
+	return nil
+}
+
+// NewestArrival returns the latest arrival hour recorded in s3_ingest_progress, or zero if it is empty.
+func (s *duckdbSink) NewestArrival(ctx context.Context) (time.Time, error) {
+	var t sql.NullTime
+	if err := s.db.QueryRowContext(ctx, `SELECT max(arrival) FROM s3_ingest_progress`).Scan(&t); err != nil {
+		return time.Time{}, fmt.Errorf("read s3 progress: %w", err)
+	}
+	return t.Time, nil
+}
+
+// store upserts records into inverter_data, adds placeholder system rows for unknown batteries, and runs
+// then (if not nil) with the number of rows stored, all in one transaction. Records without a battery ID or
+// measurement time are skipped.
+func (s *duckdbSink) store(arrival time.Time, records [][]byte, then func(tx *sql.Tx, stored int) error) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	upsert, err := tx.Prepare(upsertInverterSQL)
+	if err != nil {
+		return fmt.Errorf("prepare insert: %w", err)
+	}
+	defer upsert.Close()
+
+	var stored, skipped int
+	var added []string
+	for _, record := range records {
+		var k recordKey
+		if err := json.Unmarshal(record, &k); err != nil || k.BatteryID == "" || k.DateMeasured.IsZero() {
+			skipped++
+			continue
+		}
+		if _, err := upsert.Exec(k.BatteryID, k.DateMeasured.UTC(), string(record)); err != nil {
+			return fmt.Errorf("insert record for %s at %s: %w", k.BatteryID, k.DateMeasured.Format(time.RFC3339), err)
+		}
+		stored++
+
+		if !s.known[k.BatteryID] && !slices.Contains(added, k.BatteryID) {
+			if _, err := tx.Exec(insertPlaceholderSystemSQL, k.BatteryID); err != nil {
+				return fmt.Errorf("add system %s: %w", k.BatteryID, err)
+			}
+			added = append(added, k.BatteryID)
+		}
+	}
+	if skipped > 0 {
+		s.log.Warn("skipped records with no battery ID or measurement time",
+			"skipped", skipped, "stored", stored, "arrival", arrival)
+	}
+
+	if then != nil {
+		if err := then(tx, stored); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+
+	// Only after the commit, so a rolled-back placeholder is added again next time.
+	for _, id := range added {
+		s.known[id] = true
+		s.log.Info("added placeholder system row for a battery not in the system table", "batteryId", id)
+	}
+	return nil
+}

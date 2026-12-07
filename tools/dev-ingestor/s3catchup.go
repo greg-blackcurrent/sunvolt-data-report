@@ -27,8 +27,31 @@ type s3API interface {
 
 const hourLayout = "2006/01/02/15/"
 
-// catchUpFromS3 copies every Firehose object that arrived from opt.since's hour up to opt.until's hour into the
-// day files, skipping objects already copied. It returns the newest LastModified of the objects in the range,
+// catchUpTarget is where the S3 catch-up stores records, and how it remembers which objects it has stored.
+type catchUpTarget interface {
+	Done(key string) bool
+	// StoreObject stores one object's records and marks its key done.
+	StoreObject(key string, arrival time.Time, records [][]byte) error
+}
+
+// fileTarget stores records in the day files and progress in .state.json.
+type fileTarget struct {
+	state    *s3State
+	files    *dayWriter
+	keepDays int
+}
+
+func (t *fileTarget) Done(key string) bool { return t.state.Done(key) }
+
+func (t *fileTarget) StoreObject(key string, arrival time.Time, records [][]byte) error {
+	if err := t.files.Append(arrival, records); err != nil {
+		return err
+	}
+	return t.state.MarkDone(key, arrival, t.keepDays, time.Now())
+}
+
+// catchUpFromS3 copies every Firehose object that arrived from opt.since's hour up to opt.until's hour into
+// target, skipping objects already copied. It returns the newest LastModified of the objects in the range,
 // copied now or before, or zero if there are none.
 //
 // Firehose keys are <prefix>yyyy/MM/dd/HH/<name> by arrival hour, which sort in time order, so the listing
@@ -40,8 +63,7 @@ func catchUpFromS3(
 	bucket string,
 	src source,
 	opt options,
-	state *s3State,
-	files *dayWriter,
+	target catchUpTarget,
 ) (time.Time, error) {
 	startAfter := src.prefix + opt.since.UTC().Truncate(time.Hour).Format(hourLayout)
 	endBefore := src.prefix + opt.until.UTC().Truncate(time.Hour).Add(time.Hour).Format(hourLayout)
@@ -87,7 +109,7 @@ listing:
 			}
 			mutex.Unlock()
 
-			if state.Done(key) {
+			if target.Done(key) {
 				mutex.Lock()
 				skipped++
 				mutex.Unlock()
@@ -95,11 +117,8 @@ listing:
 			}
 
 			group.Go(func() error {
-				n, err := copyObject(gctx, log, client, bucket, key, arrival, files)
+				n, err := copyObject(gctx, log, client, bucket, key, arrival, target)
 				if err != nil {
-					return err
-				}
-				if err := state.MarkDone(key, arrival, opt.keepDays, time.Now()); err != nil {
 					return err
 				}
 				mutex.Lock()
@@ -124,14 +143,14 @@ listing:
 	return newest, nil
 }
 
-// copyObject appends one Firehose object's records to the day file for its arrival hour, as a single write.
+// copyObject stores one Firehose object's records in target, in one call.
 func copyObject(
 	ctx context.Context,
 	log *slog.Logger,
 	client s3API,
 	bucket, key string,
 	arrival time.Time,
-	files *dayWriter,
+	target catchUpTarget,
 ) (int, error) {
 	out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 	if err != nil {
@@ -159,7 +178,7 @@ func copyObject(
 		// Keep what parsed: one bad record shouldn't stop the catch-up.
 		log.Warn("malformed JSON in S3 object; kept the records before it", "key", key, "kept", len(records), "error", err)
 	}
-	if err := files.Append(arrival, records); err != nil {
+	if err := target.StoreObject(key, arrival, records); err != nil {
 		return 0, err
 	}
 	return len(records), nil

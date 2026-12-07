@@ -205,7 +205,7 @@ func TestCatchUpFromS3(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	newest, err := catchUpFromS3(ctx, testLog, fake, "b", src, opt, state, files)
+	newest, err := catchUpFromS3(ctx, testLog, fake, "b", src, opt, &fileTarget{state, files, opt.keepDays})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestCatchUpFromS3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newest, err = catchUpFromS3(ctx, testLog, fake, "b", src, opt, state, files)
+	newest, err = catchUpFromS3(ctx, testLog, fake, "b", src, opt, &fileTarget{state, files, opt.keepDays})
 	if err != nil {
 		t.Fatal(err)
 	}

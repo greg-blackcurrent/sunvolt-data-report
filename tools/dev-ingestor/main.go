@@ -8,6 +8,9 @@
 //
 // Files are written to <dir>/<source>/<yyyy-mm-dd>.jsonl, one raw record per line, by UTC arrival day.
 // See docs/plans/livedb-plan.md.
+//
+// With --duckdb, Sunvolt records are loaded into the inverter_data table of a DuckDB database instead of day
+// files. See docs/updating-dev-ingestor-for-duckdb.md in sunvolt-data-report.
 package main
 
 import (
@@ -34,6 +37,8 @@ const usage = `usage: dev-ingestor <sunvolt|bcedge|all> [flags]
 Copies production telemetry into <dir>/<source>/<yyyy-mm-dd>.jsonl: S3 catch-up first, then (with
 --follow-kinesis) a live tail of the Kinesis stream. Needs AWS credentials.
 
+With --duckdb <file>, loads sunvolt records into that database's inverter_data table instead.
+
 Flags:
 `
 
@@ -44,6 +49,7 @@ type options struct {
 	parallel      int
 	keepDays      int
 	followKinesis bool
+	duckdb        string
 }
 
 func main() {
@@ -81,6 +87,9 @@ func run(args []string) error {
 	parallel := fs.Int("parallel", 8, "S3 objects to fetch at once")
 	keepDays := fs.Int("keep-days", 3, "delete day files older than this many days")
 	followKinesis := fs.Bool("follow-kinesis", false, "after the S3 catch-up, tail the Kinesis stream until stopped")
+	duckdb := fs.String("duckdb", "",
+		"load sunvolt records into this DuckDB database's inverter_data table instead of writing day files\n"+
+			"(default --since: the newest S3 object already loaded, minus 1h)")
 
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		fs.Usage()
@@ -103,18 +112,43 @@ func run(args []string) error {
 	if *until != "" && *followKinesis {
 		return errors.New("--until can't be used with --follow-kinesis")
 	}
+	if *duckdb != "" && (len(srcs) != 1 || srcs[0].name != "sunvolt") {
+		return errors.New("--duckdb only works with the sunvolt source")
+	}
 
 	opt := options{
 		dir:           *dir,
 		parallel:      *parallel,
 		keepDays:      *keepDays,
 		followKinesis: *followKinesis,
+		duckdb:        *duckdb,
 		until:         time.Now().UTC(),
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var sink *duckdbSink
+	if opt.duckdb != "" {
+		if sink, err = openDuckDBSink(ctx, slog.Default().With("source", "sunvolt"), opt.duckdb); err != nil {
+			return err
+		}
+		defer sink.Close()
+	}
+
 	if *since != "" {
 		if opt.since, err = parseTime(*since); err != nil {
 			return fmt.Errorf("--since: %w", err)
 		}
+	} else if sink != nil {
+		newest, err := sink.NewestArrival(ctx)
+		if err != nil {
+			return err
+		}
+		if newest.IsZero() {
+			return fmt.Errorf("%s has no S3 objects loaded yet; pass --since", opt.duckdb)
+		}
+		opt.since = newest.Add(-time.Hour)
 	} else {
 		backupTime, err := latestBackupTime(filepath.Join(backupsDir, "timescale", "latest"))
 		if err != nil {
@@ -128,9 +162,6 @@ func run(args []string) error {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("load aws config: %w", err)
@@ -142,7 +173,7 @@ func run(args []string) error {
 	for _, src := range srcs {
 		group.Go(func() error {
 			log := slog.Default().With("source", src.name)
-			err := runSource(ctx, log, src, opt, s3Client, kinesisClient)
+			err := runSource(ctx, log, src, opt, s3Client, kinesisClient, sink)
 			if err != nil {
 				return fmt.Errorf("%s: %w", src.name, err)
 			}
@@ -163,19 +194,42 @@ func runSource(
 	opt options,
 	s3Client s3API,
 	kinesisClient kinesisAPI,
+	sink *duckdbSink, // nil to write day files
 ) error {
-	dir := filepath.Join(opt.dir, src.name)
-	files, err := newDayWriter(dir)
-	if err != nil {
-		return err
-	}
-	defer files.Close()
+	// Where records go: the day files, or the DuckDB sink. Each keeps its own Kinesis checkpoint, so
+	// switching between them never resumes one from the other's position.
+	var (
+		records        recordSink
+		newTarget      func() (catchUpTarget, error)
+		checkpointPath string
+	)
+	if sink != nil {
+		records = sink
+		newTarget = func() (catchUpTarget, error) { return sink, nil }
+		checkpointPath = opt.duckdb + ".kinesis-checkpoint.json"
+	} else {
+		dir := filepath.Join(opt.dir, src.name)
+		files, err := newDayWriter(dir)
+		if err != nil {
+			return err
+		}
+		defer files.Close()
 
-	if err := files.DeleteOlderThan(opt.keepDays, time.Now()); err != nil {
-		return err
+		if err := files.DeleteOlderThan(opt.keepDays, time.Now()); err != nil {
+			return err
+		}
+		records = files
+		newTarget = func() (catchUpTarget, error) {
+			state, err := loadS3State(filepath.Join(dir, ".state.json"))
+			if err != nil {
+				return nil, err
+			}
+			return &fileTarget{state: state, files: files, keepDays: opt.keepDays}, nil
+		}
+		checkpointPath = filepath.Join(dir, ".kinesis-checkpoint.json")
 	}
 
-	checkpoints, err := loadCheckpointStore(filepath.Join(dir, ".kinesis-checkpoint.json"))
+	checkpoints, err := loadCheckpointStore(checkpointPath)
 	if err != nil {
 		return err
 	}
@@ -196,7 +250,7 @@ func runSource(
 			}
 		}
 
-		state, err := loadS3State(filepath.Join(dir, ".state.json"))
+		target, err := newTarget()
 		if err != nil {
 			return err
 		}
@@ -204,7 +258,7 @@ func runSource(
 		if err != nil {
 			return err
 		}
-		newest, err := catchUpFromS3(ctx, log, s3Client, bucket, src, opt, state, files)
+		newest, err := catchUpFromS3(ctx, log, s3Client, bucket, src, opt, target)
 		if err != nil {
 			return err
 		}
@@ -221,7 +275,7 @@ func runSource(
 	if !opt.followKinesis {
 		return nil
 	}
-	return followKinesis(ctx, log, kinesisClient, src, startAt, checkpoints, files, opt.keepDays)
+	return followKinesis(ctx, log, kinesisClient, src, startAt, checkpoints, records, opt.keepDays)
 }
 
 // latestBackupTime reads the time from the name of the Timescale backup that `latest` points to, e.g.

@@ -19,7 +19,14 @@ const (
 	healthyRunDuration = 10 * time.Minute
 )
 
-// followKinesis tails the source's Kinesis stream into the day files until ctx is cancelled. Progress is kept in
+// recordSink is where followKinesis writes records: the day files, or DuckDB.
+type recordSink interface {
+	Append(arrival time.Time, records [][]byte) error
+	// DeleteOlderThan deletes data older than keepDays, where the sink keeps only recent days.
+	DeleteOlderThan(keepDays int, now time.Time) error
+}
+
+// followKinesis tails the source's Kinesis stream into files until ctx is cancelled. Progress is kept in
 // checkpoints, so it resumes where it left off, both after an error here and after a restart. With no
 // checkpoint, it starts at startAt.
 //
@@ -33,7 +40,7 @@ func followKinesis(
 	src source,
 	startAt time.Time,
 	checkpoints *checkpointStore,
-	files *dayWriter,
+	files recordSink,
 	keepDays int,
 ) error {
 	log = log.With("stream", src.stream)
