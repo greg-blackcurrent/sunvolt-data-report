@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -436,5 +438,59 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// batchTarget records the StoreObjects calls, failing from the failAt'th one (1-based) if failAt > 0.
+type batchTarget struct {
+	failAt int
+	mutex  sync.Mutex
+	calls  []int
+	keys   []string
+}
+
+func (b *batchTarget) Done(string) bool { return false }
+
+func (b *batchTarget) StoreObjects(objects []s3Object) error {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	b.calls = append(b.calls, len(objects))
+	if b.failAt > 0 && len(b.calls) >= b.failAt {
+		return errors.New("write failed")
+	}
+	for _, obj := range objects {
+		b.keys = append(b.keys, obj.key)
+	}
+	return nil
+}
+
+func TestCatchUpBatchesObjects(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var objects []fakeObject
+	for i := range maxBatchObjects*2 + 50 {
+		objects = append(objects, fakeObject{fmt.Sprintf("2026/12/08/00/o%04d", i), at, `{"a":1}`})
+	}
+	src := source{name: "bcedge", bucket: "b"}
+	opt := options{since: at, until: at, parallel: 8}
+
+	target := &batchTarget{}
+	if _, err := catchUpFromS3(ctx, testLog, &fakeS3{objects: objects}, "b", src, opt, target); err != nil {
+		t.Fatal(err)
+	}
+	if len(target.keys) != len(objects) {
+		t.Errorf("stored %d objects, want %d", len(target.keys), len(objects))
+	}
+	for _, n := range target.calls {
+		if n > maxBatchObjects {
+			t.Errorf("a batch of %d objects; the limit is %d", n, maxBatchObjects)
+		}
+	}
+
+	// A failed write stops the catch-up with its error, rather than hanging the fetchers.
+	failing := &batchTarget{failAt: 2}
+	_, err := catchUpFromS3(ctx, testLog, &fakeS3{objects: objects}, "b", src, opt, failing)
+	if err == nil || !strings.Contains(err.Error(), "write failed") {
+		t.Errorf("err = %v; want the write error", err)
 	}
 }

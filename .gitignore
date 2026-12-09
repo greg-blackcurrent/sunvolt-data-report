@@ -5,3 +5,4 @@ sunvolt-2026-10-22-v2.duckdb
 duckdb_tmp/
 local.env
 sunvolt-*.duckdb
+bcedge*.duckdb*

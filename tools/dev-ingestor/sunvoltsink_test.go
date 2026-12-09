@@ -9,9 +9,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-func TestDuckDBSinkCatchUp(t *testing.T) {
+func TestSunvoltSinkCatchUp(t *testing.T) {
 	ctx := context.Background()
-	sink, err := openDuckDBSink(ctx, testLog, "") // in-memory
+	sink, err := openSunvoltSink(ctx, testLog, "") // in-memory
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,9 +125,9 @@ func TestDuckDBSinkCatchUp(t *testing.T) {
 	}
 }
 
-func TestDuckDBSinkRollsBackFailedObject(t *testing.T) {
+func TestSunvoltSinkRollsBackFailedObject(t *testing.T) {
 	ctx := context.Background()
-	sink, err := openDuckDBSink(ctx, testLog, "")
+	sink, err := openSunvoltSink(ctx, testLog, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestDuckDBSinkRollsBackFailedObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := []byte(`{"BatteryId":"BAT-1","DateMeasured":"2026-11-28T03:00:00Z"}`)
-	if err := sink.StoreObject("k", time.Now(), [][]byte{record}); err == nil {
+	if err := sink.StoreObjects([]s3Object{{"k", time.Now(), [][]byte{record}}}); err == nil {
 		t.Fatal("want an error")
 	}
 	var n int
@@ -153,9 +153,9 @@ func TestDuckDBSinkRollsBackFailedObject(t *testing.T) {
 	}
 }
 
-func TestDuckDBSinkAppend(t *testing.T) {
+func TestSunvoltSinkAppend(t *testing.T) {
 	ctx := context.Background()
-	sink, err := openDuckDBSink(ctx, testLog, "")
+	sink, err := openSunvoltSink(ctx, testLog, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,18 +193,34 @@ func TestDuckDBSinkAppend(t *testing.T) {
 	}
 }
 
-func TestDuckDBOnlyForSunvolt(t *testing.T) {
-	for _, src := range []string{"bcedge", "all"} {
-		err := run([]string{src, "--duckdb", "x.duckdb", "--since", "2026-11-28"})
-		if err == nil || !strings.Contains(err.Error(), "only works with the sunvolt source") {
-			t.Errorf("%s: err = %v", src, err)
+func TestDuckDBTakesOneSource(t *testing.T) {
+	err := run([]string{"all", "--duckdb", "x.duckdb", "--since", "2026-11-28"})
+	if err == nil || !strings.Contains(err.Error(), "--duckdb takes one source") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestDuckDBRefusesOtherSourcesDatabase(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ created, opened string }{{"sunvolt", "bcedge"}, {"bcedge", "sunvolt"}} {
+		path := t.TempDir() + "/" + tc.created + ".duckdb"
+		sink, err := openDBSink(ctx, source{name: tc.created}, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sink.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = openDBSink(ctx, source{name: tc.opened}, path)
+		if err == nil || !strings.Contains(err.Error(), "belongs to another source") {
+			t.Errorf("%s database opened for %s: err = %v", tc.created, tc.opened, err)
 		}
 	}
 }
 
-func TestDuckDBSinkRejectsUnreadableObject(t *testing.T) {
+func TestSunvoltSinkRejectsUnreadableObject(t *testing.T) {
 	ctx := context.Background()
-	sink, err := openDuckDBSink(ctx, testLog, "")
+	sink, err := openSunvoltSink(ctx, testLog, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +228,7 @@ func TestDuckDBSinkRejectsUnreadableObject(t *testing.T) {
 
 	// A whole object in a format the sink can't read must fail, not be marked done with no rows.
 	records := [][]byte{[]byte(`{"deviceId":"X","ts":1}`), []byte(`{"deviceId":"Y","ts":2}`)}
-	err = sink.StoreObject("k", time.Now(), records)
+	err = sink.StoreObjects([]s3Object{{"k", time.Now(), records}})
 	if err == nil || !strings.Contains(err.Error(), `first record: {"deviceId":"X"`) {
 		t.Fatalf("err = %v; want an error quoting the first record", err)
 	}
@@ -221,13 +237,13 @@ func TestDuckDBSinkRejectsUnreadableObject(t *testing.T) {
 	}
 }
 
-func TestDuckDBSinkSkipsRecordsCoveredByAPI(t *testing.T) {
+func TestSunvoltSinkSkipsRecordsCoveredByAPI(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir() + "/test.duckdb"
 
 	// sunvoltarchiver stored API readings for BAT-1 up to 13:00:00.25, and its request window ran on to
 	// 13:02. Only the readings themselves count as covered.
-	setup, err := openDuckDBSink(ctx, testLog, path)
+	setup, err := openSunvoltSink(ctx, testLog, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +261,7 @@ func TestDuckDBSinkSkipsRecordsCoveredByAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sink, err := openDuckDBSink(ctx, testLog, path)
+	sink, err := openSunvoltSink(ctx, testLog, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +274,7 @@ func TestDuckDBSinkSkipsRecordsCoveredByAPI(t *testing.T) {
 		[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T13:01:00Z"}`), // inside the request window: kept
 		[]byte(`{"BatteryId":"BAT-2","Date":"2026-10-22T12:00:00Z"}`), // no API data for BAT-2
 	}
-	if err := sink.StoreObject("a", time.Now(), records); err != nil {
+	if err := sink.StoreObjects([]s3Object{{"a", time.Now(), records}}); err != nil {
 		t.Fatal(err)
 	}
 	var got []string
@@ -281,7 +297,7 @@ func TestDuckDBSinkSkipsRecordsCoveredByAPI(t *testing.T) {
 
 	// An object made up entirely of covered records is fine: it's marked done, not treated as unreadable.
 	covered := [][]byte{[]byte(`{"BatteryId":"BAT-1","Date":"2026-10-22T06:00:00Z"}`)}
-	if err := sink.StoreObject("b", time.Now(), covered); err != nil {
+	if err := sink.StoreObjects([]s3Object{{"b", time.Now(), covered}}); err != nil {
 		t.Fatalf("all-covered object: %v", err)
 	}
 	if !sink.Done("b") {
@@ -289,9 +305,9 @@ func TestDuckDBSinkSkipsRecordsCoveredByAPI(t *testing.T) {
 	}
 }
 
-func TestDuckDBSinkBatches(t *testing.T) {
+func TestSunvoltSinkBatches(t *testing.T) {
 	ctx := context.Background()
-	sink, err := openDuckDBSink(ctx, testLog, "")
+	sink, err := openSunvoltSink(ctx, testLog, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +321,7 @@ func TestDuckDBSinkBatches(t *testing.T) {
 		records = append(records, []byte(`{"BatteryId":"BAT-1","Date":"`+ts+`","v":1}`))
 	}
 	records = append(records, []byte(`{"BatteryId":"BAT-1","Date":"`+base.Format(time.RFC3339)+`","v":2}`))
-	if err := sink.StoreObject("k", time.Now(), records); err != nil {
+	if err := sink.StoreObjects([]s3Object{{"k", time.Now(), records}}); err != nil {
 		t.Fatal(err)
 	}
 

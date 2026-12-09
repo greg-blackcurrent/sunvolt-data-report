@@ -9,8 +9,10 @@
 // Files are written to <dir>/<source>/<yyyy-mm-dd>.jsonl, one raw record per line, by UTC arrival day.
 // See docs/plans/livedb-plan.md.
 //
-// With --duckdb, Sunvolt records are loaded into the inverter_data table of a DuckDB database instead of day
-// files. See docs/updating-dev-ingestor-for-duckdb.md in sunvolt-data-report.
+// With --duckdb, records are loaded into a DuckDB database instead of day files: Sunvolt records into its
+// inverter_data table, bcedge records into its bcedge_telemetry table. Each source needs its own database.
+// See docs/updating-dev-ingestor-for-duckdb.md and docs/ingesting-bcedge-into-duckdb.md in
+// sunvolt-data-report.
 package main
 
 import (
@@ -37,7 +39,8 @@ const usage = `usage: dev-ingestor <sunvolt|bcedge|all> [flags]
 Copies production telemetry into <dir>/<source>/<yyyy-mm-dd>.jsonl: S3 catch-up first, then (with
 --follow-kinesis) a live tail of the Kinesis stream. Needs AWS credentials.
 
-With --duckdb <file>, loads sunvolt records into that database's inverter_data table instead.
+With --duckdb <file>, loads one source into that database instead: sunvolt into inverter_data, bcedge
+into bcedge_telemetry. Each source needs its own database.
 
 Flags:
 `
@@ -88,7 +91,8 @@ func run(args []string) error {
 	keepDays := fs.Int("keep-days", 3, "delete day files older than this many days")
 	followKinesis := fs.Bool("follow-kinesis", false, "after the S3 catch-up, tail the Kinesis stream until stopped")
 	duckdb := fs.String("duckdb", "",
-		"load sunvolt records into this DuckDB database's inverter_data table instead of writing day files\n"+
+		"load records into this DuckDB database instead of writing day files: sunvolt into inverter_data,\n"+
+			"bcedge into bcedge_telemetry\n"+
 			"(default --since: the newest S3 object already loaded, minus 1h; the whole archive if none are)")
 
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
@@ -112,8 +116,8 @@ func run(args []string) error {
 	if *until != "" && *followKinesis {
 		return errors.New("--until can't be used with --follow-kinesis")
 	}
-	if *duckdb != "" && (len(srcs) != 1 || srcs[0].name != "sunvolt") {
-		return errors.New("--duckdb only works with the sunvolt source")
+	if *duckdb != "" && len(srcs) != 1 {
+		return errors.New("--duckdb takes one source, sunvolt or bcedge: each needs its own database")
 	}
 
 	opt := options{
@@ -128,9 +132,9 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	var sink *duckdbSink
+	var sink dbSink
 	if opt.duckdb != "" {
-		if sink, err = openDuckDBSink(ctx, slog.Default().With("source", "sunvolt"), opt.duckdb); err != nil {
+		if sink, err = openDBSink(ctx, srcs[0], opt.duckdb); err != nil {
 			return err
 		}
 		defer sink.Close()
@@ -194,7 +198,7 @@ func runSource(
 	opt options,
 	s3Client s3API,
 	kinesisClient kinesisAPI,
-	sink *duckdbSink, // nil to write day files
+	sink dbSink, // nil to write day files
 ) error {
 	// Where records go: the day files, or the DuckDB sink. Each keeps its own Kinesis checkpoint, so
 	// switching between them never resumes one from the other's position.
@@ -276,6 +280,26 @@ func runSource(
 		return nil
 	}
 	return followKinesis(ctx, log, kinesisClient, src, startAt, checkpoints, records, opt.keepDays)
+}
+
+// openDBSink opens the database that --duckdb loads src into.
+func openDBSink(ctx context.Context, src source, path string) (dbSink, error) {
+	log := slog.Default().With("source", src.name)
+	switch src.name {
+	case "sunvolt":
+		sink, err := openSunvoltSink(ctx, log, path)
+		if err != nil {
+			return nil, err
+		}
+		return sink, nil
+	case "bcedge":
+		sink, err := openBcedgeSink(ctx, log, path)
+		if err != nil {
+			return nil, err
+		}
+		return sink, nil
+	}
+	return nil, fmt.Errorf("--duckdb doesn't support the %s source", src.name)
 }
 
 // latestBackupTime reads the time from the name of the Timescale backup that `latest` points to, e.g.
