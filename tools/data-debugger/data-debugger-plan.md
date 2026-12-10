@@ -94,9 +94,11 @@ Columns: `battery_id, name, inverter_kw, has_battery, is_site_total, units, pv_l
 grid_limit_kw, confidence (high | low if < 30 days | manual), days, bat99, pv99, grid99, computed_at`.
 
 Limits:
-- `pv_limit_kw` = max(1.44 × rating, 1.15 × observed PV peak)
-- `battery_limit_kw` = 1.12 × rating
-- `grid_limit_kw` = max(rating, 1.2 × observed grid peak)
+- `pv_limit_kw` = max(2 × rating, 1.15 × observed PV peak). Systems can generate up to 2× their rating: PV is
+  DC string power (up to 2.1× seen).
+- `battery_limit_kw` = 1.12 × rating. Battery power is a hard inverter limit: p99.9 is 1.04× rating across
+  10.7M readings since June 2026.
+- `grid_limit_kw` = max(2 × rating, 1.2 × observed grid peak). Grid counters often see the whole site.
 - A site total's rating is the sum of its units' ratings.
 
 Manual overrides are at the end of the SQL file. Trinity Holdings 2 is set to 100 kW: its battery is small,
@@ -255,9 +257,23 @@ doesn't):
 - `E_inst`: trapezoidal integral of cleaned instantaneous power over each interval, skipping intervals longer
   than 10 minutes
 - `E_acc`: the counter delta over the same intervals, using good readings only
-- Flag a window when `|E_inst - E_acc| > max(2 kWh, 20% of max(E_inst, E_acc))`.
-- Merge consecutive flagged windows into one range, if it lasts at least 30 minutes from first to last window
+- **Baseline per counter.** Over its whole history, take the median of `E_inst / E_acc` over windows where the
+  counter moved more than 2 kWh (needs 50+ windows):
+  - `no_reference`: instantaneous energy is under 10% of the counter's in more than 80% of windows (e.g.
+    `GridWattage` never negative on a unit whose export counter is the site meter). Not checked.
+  - `scaled`: the median is off 1 by more than 5% and steady (IQR under 30% of the median), e.g. a site
+    meter shared by three units reads 0.34. Windows are compared against `k = median`, so only changes from the
+    normal ratio are flagged.
+  - `normal` (k = 1) or `few` (too little data; k = 1).
+  Stored in `sync_baseline`, and shown above the chart when it isn't normal.
+- Flag a window when `|E_inst - k·E_acc| > max(3 kWh, 25% of max(E_inst, k·E_acc))`.
+- Merge consecutive flagged windows into one range, if it lasts at least 60 minutes from first to last window
   start. With overlapping windows, one bad interval flags 6 windows in a row.
+
+Tuning (2026-12-10): with 2 kWh / 20% / 30 min and no baseline, there were 2,759 ranges, 798 of them from the
+15 counters that never track instantaneous power 1:1. The baseline removes those, and 3 kWh / 25% / 60 min
+removes battery direction changes and 5-minute sampling noise: 785 ranges, median peak 12 kWh per window.
+Sampled ranges were all real (MacHops export: inst 0 vs counter 184 kWh; Gavins-Goats import: 301 vs 2 kWh).
 - Skip windows that overlap a counter anomaly or have too little data (below about 50% coverage).
 
 Store the per-window diffs too (`sync_window`), so the thresholds can be tuned without recomputing everything.
@@ -311,8 +327,8 @@ First precompute (6 minutes), compared with the JS fleet report:
 | Blips | rate | 2,687 | 2,932 |
 | Blips | energy | 191 | — |
 | Resets | rate | 168 | 112 |
-| Jumps | rate | 65 | 224 + 202 sustained |
-| Out of sync | sync | 2,759 on 68 systems | — |
+| Jumps | rate | 45 (65 before the 2× limits) | 224 + 202 sustained |
+| Out of sync | sync | 785 after tuning (2,759 before) | — |
 
 UI decisions made while building:
 - **Instantaneous power is joined linearly**, since it is a point sample. A step-after line made it look one
@@ -325,9 +341,9 @@ UI decisions made while building:
   sidecar file changes, so precompute can run while it serves.
 
 Next:
-- Tune the out-of-sync thresholds with `sync_window`. Grid metrics dominate (export 1,000 and import 742
-  ranges), and several of the top systems are sub-units or site totals, so some may be the counter and
-  `GridWattage` measuring different scopes rather than faults.
+- Out-of-sync is still mostly grid (export 335, import 266 of 785), on site totals and sub-units where the
+  counter and `GridWattage` cover different scopes for weeks at a time. Those show up as one range per day; a
+  regime that lasts weeks could be merged into one event.
 - AgVance-Rolleston1: its grid counters look like the site's meter (export at 95–130 kW midday on a 50 kW
   PV-only unit). Its grid limit should come from the counter, not `GridWattage`.
 - 18 systems have no rating and are skipped. Most are duplicate rows with no readings (NZGB-Hastings-1 and -2

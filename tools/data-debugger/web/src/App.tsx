@@ -25,6 +25,7 @@ import {
   type MetricKey,
   limitFor,
   useAnomalies,
+  useBaselines,
   useDays,
   useMetrics,
   useSeries,
@@ -83,6 +84,8 @@ export function App() {
   const dayMap = useMemo(() => new Map((days.data ?? []).map((d) => [d.day, d])), [days.data]);
   const series = useSeries(systemId, day, metric);
   const anomalies = useAnomalies(systemId);
+  const baselines = useBaselines(systemId);
+  const baseline = baselines.data?.find((b) => b.metric === metric);
 
   const power = useMemo(
     () => (series.data ? computePower(series.data, limitKw, mode) : null),
@@ -261,6 +264,14 @@ export function App() {
                 </Text>
               </Group>
             </Group>
+            {baseline && (
+              <BaselineNote
+                kind={baseline.kind}
+                ratio={baseline.ratio}
+                noRef={baseline.noRef}
+                label={metricDef?.label ?? metric}
+              />
+            )}
             {series.error && <Alert color="red">{String(series.error)}</Alert>}
             {series.data && power && energy && (
               <Chart
@@ -326,4 +337,29 @@ function Legend({ view, showInst, limitKw }: { view: View; showInst: boolean; li
       {dot(C.range, 'Out of range / 64-bit max')}
     </Group>
   );
+}
+
+/** Explains a counter whose instantaneous power doesn't track it 1:1, since that changes what out-of-sync means. */
+function BaselineNote({ kind, ratio, noRef, label }: { kind: string; ratio: number; noRef: number; label: string }) {
+  if (kind === 'scaled') {
+    return (
+      <Alert color="grape" variant="light" py={6} mb="xs">
+        <Text size="xs">
+          Instantaneous {label.toLowerCase()} normally reads {ratio.toFixed(2)}× this counter. Out-of-sync is checked
+          against that ratio, so only changes from it are flagged; the virtual accumulator isn't scaled.
+        </Text>
+      </Alert>
+    );
+  }
+  if (kind === 'no_reference') {
+    return (
+      <Alert color="gray" variant="light" py={6} mb="xs">
+        <Text size="xs">
+          Instantaneous power doesn't measure this counter: it is under 10% of the counter in {Math.round(noRef * 100)}%
+          of windows. {label} isn't checked for out-of-sync.
+        </Text>
+      </Alert>
+    );
+  }
+  return null;
 }

@@ -145,7 +145,7 @@ func TestHoldAndCatchUp(t *testing.T) {
 func TestSync(t *testing.T) {
 	s := steady(2000, 60)
 	p := CleanInst(s, 112)
-	if _, ranges := Sync(s, p, nil); len(ranges) != 0 {
+	if _, ranges, _ := Sync(s, p, nil); len(ranges) != 0 {
 		t.Fatalf("in sync: got %+v", ranges)
 	}
 
@@ -153,7 +153,7 @@ func TestSync(t *testing.T) {
 	for i := 600; i < 840; i++ {
 		p[i] = 84
 	}
-	windows, ranges := Sync(s, p, nil)
+	windows, ranges, _ := Sync(s, p, nil)
 	if len(ranges) != 1 {
 		t.Fatalf("got %d ranges: %+v", len(ranges), ranges)
 	}
@@ -170,7 +170,7 @@ func TestSync(t *testing.T) {
 	for i := 600; i < 610; i++ {
 		p[i] = 110
 	}
-	if _, ranges := Sync(s, p, nil); len(ranges) != 0 {
+	if _, ranges, _ := Sync(s, p, nil); len(ranges) != 0 {
 		t.Fatalf("short glitch: got %+v", ranges)
 	}
 
@@ -180,8 +180,57 @@ func TestSync(t *testing.T) {
 		p[i] = 84
 	}
 	anomaly := []Event{{I0: 500, I1: 900}}
-	if _, ranges := Sync(s, p, anomaly); len(ranges) != 0 {
+	if _, ranges, _ := Sync(s, p, anomaly); len(ranges) != 0 {
 		t.Fatalf("inside anomaly: got %+v", ranges)
+	}
+}
+
+// A counter that steadily reads 3x its instantaneous power (a site meter shared by three units) is "scaled":
+// it isn't out of sync, but a change from that ratio is.
+func TestSyncScaledBaseline(t *testing.T) {
+	s := steady(2000, 60)
+	p := CleanInst(s, 112)
+	for i := range p {
+		p[i] = 20
+	}
+	_, ranges, base := Sync(s, p, nil)
+	if base.Kind != "scaled" || math.Abs(base.Ratio-1.0/3) > 0.02 {
+		t.Fatalf("baseline %+v", base)
+	}
+	if len(ranges) != 0 {
+		t.Fatalf("steady ratio: got %+v", ranges)
+	}
+	// Instantaneous power reads the counter's full 60 kW for 2 hours: one range against the 1/3 baseline.
+	for i := 600; i < 840; i++ {
+		p[i] = 60
+	}
+	if _, ranges, _ := Sync(s, p, nil); len(ranges) != 1 {
+		t.Fatalf("change from baseline: got %d ranges: %+v", len(ranges), ranges)
+	}
+}
+
+// Instantaneous power that is always 0 doesn't measure the counter: no reference, so no ranges.
+func TestSyncNoReference(t *testing.T) {
+	s := steady(2000, 60)
+	p := CleanInst(s, 112)
+	for i := range p {
+		p[i] = 0
+	}
+	_, ranges, base := Sync(s, p, nil)
+	if base.Kind != "no_reference" || len(ranges) != 0 {
+		t.Fatalf("baseline %+v, ranges %+v", base, ranges)
+	}
+}
+
+// Battery-style noise: instantaneous power 20% off for an hour at modest power isn't flagged.
+func TestSyncToleratesSmallDifferences(t *testing.T) {
+	s := steady(2000, 20)
+	p := CleanInst(s, 56)
+	for i := 600; i < 720; i++ {
+		p[i] = 24
+	}
+	if _, ranges, base := Sync(s, p, nil); len(ranges) != 0 || base.Kind != "normal" {
+		t.Fatalf("baseline %+v, ranges %+v", base, ranges)
 	}
 }
 

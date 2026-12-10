@@ -1,7 +1,8 @@
-// The selected system's anomalies, filterable by metric and class. Clicking a row jumps the chart to it.
+// The selected system's anomalies, filterable by metric and class and sortable by any column. Clicking a row
+// jumps the chart to it.
 
 import { useMemo, useState } from 'react';
-import { Badge, Chip, Group, ScrollArea, Select, Table, Text } from '@mantine/core';
+import { Badge, Chip, Group, ScrollArea, Select, Table, Text, UnstyledButton } from '@mantine/core';
 import type { Anomaly, AnomalyClass, Metric, MetricKey } from './api';
 import { fmtDateTime, fmtTime, nzDay } from './series';
 import { classColor, classLabel } from './style';
@@ -18,6 +19,40 @@ interface Props {
   onSelect: (a: Anomaly) => void;
 }
 
+type SortKey = 'start' | 'end' | 'duration' | 'metric' | 'class' | 'level' | 'detectedBy' | 'readings' | 'kwh';
+
+interface Column {
+  key: SortKey;
+  label: string;
+  numeric?: boolean;
+  title?: string;
+  /** The value sorted on; null sorts last in either direction. */
+  value: (a: Anomaly) => string | number | null;
+}
+
+const COLUMNS: Column[] = [
+  { key: 'start', label: 'Start', value: (a) => a.start },
+  { key: 'end', label: 'End', value: (a) => (a.end === a.start ? null : a.end) },
+  { key: 'duration', label: 'Duration', numeric: true, value: (a) => (a.end > a.start ? a.end - a.start : null) },
+  { key: 'metric', label: 'Metric', value: (a) => a.metric },
+  { key: 'class', label: 'Class', value: (a) => classLabel[a.class] ?? a.class },
+  { key: 'level', label: 'Level', value: (a) => a.level },
+  { key: 'detectedBy', label: 'Detected by', value: (a) => a.detectedBy },
+  { key: 'readings', label: 'Readings', numeric: true, value: (a) => a.readings },
+  {
+    key: 'kwh',
+    label: 'kWh',
+    numeric: true,
+    title: 'Sorted by size, ignoring sign',
+    value: (a) => (a.magnitudeKwh === null ? null : Math.abs(a.magnitudeKwh)),
+  },
+];
+
+function compare(x: string | number | null, y: string | number | null): number {
+  if (typeof x === 'number' && typeof y === 'number') return x - y;
+  return String(x).localeCompare(String(y));
+}
+
 function duration(ms: number): string {
   if (ms < 60e3) return `${Math.round(ms / 1e3)} s`;
   if (ms < 3600e3) return `${Math.round(ms / 60e3)} min`;
@@ -29,6 +64,7 @@ export function AnomalyTable({ anomalies, metrics, metric, selected, onSelect }:
   // 'current' follows the chart's metric.
   const [metricFilter, setMetricFilter] = useState<string>('current');
   const [classes, setClasses] = useState<string[]>(DEFAULT_CLASSES);
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'start', desc: false });
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -40,15 +76,30 @@ export function AnomalyTable({ anomalies, metrics, metric, selected, onSelect }:
     return c;
   }, [anomalies, metricFilter, metric]);
 
-  const rows = useMemo(
-    () =>
-      anomalies.filter(
-        (a) =>
-          classes.includes(a.class) &&
-          (metricFilter === 'all' || a.metric === (metricFilter === 'current' ? metric : metricFilter)),
-      ),
-    [anomalies, classes, metricFilter, metric],
-  );
+  const rows = useMemo(() => {
+    const filtered = anomalies.filter(
+      (a) =>
+        classes.includes(a.class) &&
+        (metricFilter === 'all' || a.metric === (metricFilter === 'current' ? metric : metricFilter)),
+    );
+    const col = COLUMNS.find((c) => c.key === sort.key)!;
+    const dir = sort.desc ? -1 : 1;
+    return filtered.sort((a, b) => {
+      const x = col.value(a);
+      const y = col.value(b);
+      if (x === null || y === null) {
+        if (x !== y) return x === null ? 1 : -1;
+      } else {
+        const c = compare(x, y);
+        if (c !== 0) return c * dir;
+      }
+      return a.start - b.start;
+    });
+  }, [anomalies, classes, metricFilter, metric, sort]);
+
+  // A new column sorts ascending, except numbers, which start with the largest. Clicking again reverses it.
+  const sortBy = (c: Column) =>
+    setSort((s) => (s.key === c.key ? { key: c.key, desc: !s.desc } : { key: c.key, desc: !!c.numeric }));
   const label = (k: string) => metrics.find((m) => m.key === k)?.label ?? k;
 
   return (
@@ -80,15 +131,24 @@ export function AnomalyTable({ anomalies, metrics, metric, selected, onSelect }:
         <Table highlightOnHover stickyHeader fz="xs" verticalSpacing={4}>
           <Table.Thead>
             <Table.Tr>
-              <Table.Th>Start</Table.Th>
-              <Table.Th>End</Table.Th>
-              <Table.Th>Duration</Table.Th>
-              <Table.Th>Metric</Table.Th>
-              <Table.Th>Class</Table.Th>
-              <Table.Th>Level</Table.Th>
-              <Table.Th>Detected by</Table.Th>
-              <Table.Th ta="right">Readings</Table.Th>
-              <Table.Th ta="right">kWh</Table.Th>
+              {COLUMNS.map((c) => {
+                const active = sort.key === c.key;
+                return (
+                  <Table.Th
+                    key={c.key}
+                    ta={c.key === 'readings' || c.key === 'kwh' ? 'right' : undefined}
+                    aria-sort={active ? (sort.desc ? 'descending' : 'ascending') : 'none'}
+                    title={c.title}
+                  >
+                    <UnstyledButton onClick={() => sortBy(c)} fz="xs" fw={700}>
+                      {c.label}
+                      <Text span c={active ? undefined : 'dimmed'} fz={10} ml={4}>
+                        {active ? (sort.desc ? '▼' : '▲') : '↕'}
+                      </Text>
+                    </UnstyledButton>
+                  </Table.Th>
+                );
+              })}
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>

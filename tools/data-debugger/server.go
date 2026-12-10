@@ -88,6 +88,7 @@ func runServe(ctx context.Context, log *slog.Logger, srcPath, sidecarPath, addr 
 	mux.HandleFunc("GET /api/days", s.handleDays)
 	mux.HandleFunc("GET /api/series", s.handleSeries)
 	mux.HandleFunc("GET /api/anomalies", s.handleAnomalies)
+	mux.HandleFunc("GET /api/baselines", s.handleBaselines)
 	mux.Handle("GET /", spaHandler(dist))
 
 	httpServer := &http.Server{Addr: addr, Handler: mux}
@@ -118,8 +119,8 @@ func spaHandler(dist fs.FS) http.Handler {
 	})
 }
 
-// reloadSidecar copies system_rating and anomaly from the sidecar database into memory, if the file has
-// changed since the last copy. A missing sidecar, or a missing table, gives an empty table.
+// reloadSidecar copies system_rating, anomaly and sync_baseline from the sidecar database into memory, if the
+// file has changed since the last copy. A missing sidecar, or a missing table, gives an empty table.
 func (s *server) reloadSidecar(ctx context.Context) error {
 	s.reloadMutex.Lock()
 	defer s.reloadMutex.Unlock()
@@ -156,6 +157,10 @@ func (s *server) reloadSidecar(ctx context.Context) error {
 		magnitude_kwh DOUBLE, detail JSON)`); err != nil {
 		return err
 	}
+	if err := exec(`CREATE TABLE IF NOT EXISTS sync_baseline (battery_id VARCHAR, metric VARCHAR, kind VARCHAR,
+		ratio DOUBLE, p25 DOUBLE, p75 DOUBLE, no_ref DOUBLE, windows INTEGER)`); err != nil {
+		return err
+	}
 	if mtime.IsZero() {
 		s.log.Warn("no sidecar database; ratings and anomalies are empty (run precompute)", "path", s.sidecarPath)
 		return nil
@@ -185,7 +190,7 @@ func (s *server) reloadSidecar(ctx context.Context) error {
 	}
 	rows.Close()
 
-	for _, t := range []string{"system_rating", "anomaly"} {
+	for _, t := range []string{"system_rating", "anomaly", "sync_baseline"} {
 		if !tables[t] {
 			s.log.Warn("sidecar has no table; leaving it empty", "table", t)
 			continue
@@ -421,6 +426,46 @@ func (s *server) handleAnomalies(w http.ResponseWriter, r *http.Request) {
 		a.MagnitudeKWh = nullable(mag)
 		a.Detail = json.RawMessage(detail)
 		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		httpError(w, s.log, err)
+		return
+	}
+	writeJSON(w, out)
+}
+
+type baselineJSON struct {
+	Metric  string  `json:"metric"`
+	Kind    string  `json:"kind"`
+	Ratio   float64 `json:"ratio"`
+	P25     float64 `json:"p25"`
+	P75     float64 `json:"p75"`
+	NoRef   float64 `json:"noRef"`
+	Windows int     `json:"windows"`
+}
+
+// handleBaselines returns how each of a system's counters normally relates to its instantaneous power.
+func (s *server) handleBaselines(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := s.reloadSidecar(ctx); err != nil {
+		httpError(w, s.log, err)
+		return
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT metric, kind, ratio, p25, p75, no_ref, windows
+		FROM sync_baseline WHERE battery_id = $1`, r.URL.Query().Get("system"))
+	if err != nil {
+		httpError(w, s.log, err)
+		return
+	}
+	defer rows.Close()
+	out := []baselineJSON{}
+	for rows.Next() {
+		var b baselineJSON
+		if err := rows.Scan(&b.Metric, &b.Kind, &b.Ratio, &b.P25, &b.P75, &b.NoRef, &b.Windows); err != nil {
+			httpError(w, s.log, err)
+			return
+		}
+		out = append(out, b)
 	}
 	if err := rows.Err(); err != nil {
 		httpError(w, s.log, err)

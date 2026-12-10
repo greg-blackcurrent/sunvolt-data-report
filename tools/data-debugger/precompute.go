@@ -49,6 +49,17 @@ CREATE OR REPLACE TABLE sync_window (
     e_acc_kwh  DOUBLE      NOT NULL,
     coverage   DOUBLE      NOT NULL
 );
+-- How each counter's instantaneous power normally relates to it (see detect.Baseline).
+CREATE OR REPLACE TABLE sync_baseline (
+    battery_id VARCHAR NOT NULL,
+    metric     VARCHAR NOT NULL,
+    kind       VARCHAR NOT NULL, -- normal, scaled, no_reference, few
+    ratio      DOUBLE  NOT NULL, -- median E_inst / E_acc
+    p25        DOUBLE  NOT NULL,
+    p75        DOUBLE  NOT NULL,
+    no_ref     DOUBLE  NOT NULL, -- share of windows with instantaneous energy under 10% of the counter's
+    windows    INTEGER NOT NULL
+);
 CREATE OR REPLACE TABLE meta (key VARCHAR NOT NULL, value VARCHAR NOT NULL);`
 
 // ratedSystem is a system with its limits from system_rating, in metric order.
@@ -110,8 +121,12 @@ func runPrecompute(ctx context.Context, log *slog.Logger, srcPath, dbPath string
 		if err != nil {
 			return err
 		}
-		counts, err = detectAll(ctx, log, db, systems, anomalies, windows)
-		return errors.Join(err, anomalies.Close(), windows.Close())
+		baselines, err := duckdb.NewAppenderFromConn(dc.(driver.Conn), "", "sync_baseline")
+		if err != nil {
+			return err
+		}
+		counts, err = detectAll(ctx, log, db, systems, anomalies, windows, baselines)
+		return errors.Join(err, anomalies.Close(), windows.Close(), baselines.Close())
 	})
 	if err != nil {
 		return err
@@ -144,6 +159,11 @@ func runPrecompute(ctx context.Context, log *slog.Logger, srcPath, dbPath string
 		"sync_min_coverage":      detect.SyncMinCoverage,
 		"sync_min_run_minutes":   detect.SyncMinRunMs / 60e3,
 		"sync_store_min_kwh":     detect.SyncStoreMinKWh,
+		"baseline_min_kwh":       detect.BaselineMinKWh,
+		"baseline_min_windows":   detect.BaselineMinWindows,
+		"baseline_no_ref_share":  detect.BaselineNoRefShare,
+		"baseline_scale_tol":     detect.BaselineScaleTol,
+		"baseline_max_spread":    detect.BaselineMaxSpread,
 		"precompute_seconds":     math.Round(time.Since(started).Seconds()),
 	}
 	for k, v := range meta {
@@ -212,15 +232,16 @@ const detectWorkers = 4
 
 // detected is one system's results, for one metric.
 type detected struct {
-	metric  string
-	events  []detect.Event
-	windows []detect.Window
+	metric   string
+	events   []detect.Event
+	windows  []detect.Window
+	baseline detect.Baseline
 }
 
 // detectAll runs the detectors over every system and appends the results. Systems are processed in parallel,
 // and the results appended from this goroutine, as an appender isn't safe for concurrent use.
 func detectAll(ctx context.Context, log *slog.Logger, db *sql.DB, systems []ratedSystem,
-	anomalies, windows *duckdb.Appender) (map[string]int, error) {
+	anomalies, windows, baselines *duckdb.Appender) (map[string]int, error) {
 	cols := []string{"epoch_ms(date_measured)"}
 	for _, m := range metrics {
 		cols = append(cols, fmt.Sprintf("payload.%s::DOUBLE", m.AccField))
@@ -264,8 +285,8 @@ func detectAll(ctx context.Context, log *slog.Logger, db *sql.DB, systems []rate
 					for k, m := range metrics {
 						p := detect.CleanInst(series[k], sys.limits[k])
 						evs := detect.Counter(series[k], p, sys.limits[k])
-						wins, ranges := detect.Sync(series[k], p, evs)
-						r.metrics = append(r.metrics, detected{m.Key, append(evs, ranges...), wins})
+						wins, ranges, base := detect.Sync(series[k], p, evs)
+						r.metrics = append(r.metrics, detected{m.Key, append(evs, ranges...), wins, base})
 					}
 				}
 				r.took = time.Since(t0)
@@ -299,6 +320,12 @@ func detectAll(ctx context.Context, log *slog.Logger, db *sql.DB, systems []rate
 					return nil, err
 				}
 			}
+			b := d.baseline
+			if err := baselines.AppendRow(r.sys.id, d.metric, b.Kind, b.Ratio, b.P25, b.P75, b.NoRef,
+				int32(b.Windows)); err != nil {
+				return nil, err
+			}
+			counts["baseline/"+b.Kind]++
 			events += len(d.events)
 			nwin += len(d.windows)
 		}

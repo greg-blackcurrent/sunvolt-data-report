@@ -59,23 +59,25 @@ sized AS (
   FROM ev WHERE bat99 > 1 OR pv99 > 1)
 SELECT sized.battery_id, sized.name, inverter_kw, has_battery,
   st.name IS NOT NULL AS is_site_total, st.units,
-  -- Limits for the chart and detector. Charge and discharge are inverter-limited. PV and grid use what the
-  -- system has actually done, plus a margin, since DC oversizing and grid connections vary by site.
-  round(greatest(1.44 * inverter_kw, 1.15 * pv99)) AS pv_limit_kw,
+  -- Limits for the chart and detector. Systems can generate up to 2x their rating: PV is DC string power (up to
+  -- 2.1x seen), and grid counters often see the whole site (over 2x is common). So PV and grid are at least 2x,
+  -- or what the system has actually done plus a margin. Battery power is a hard inverter limit (p99.9 is 1.04x
+  -- across 10.7M readings since June 2026), so charge and discharge stay at 1.12x.
+  round(greatest(2 * inverter_kw, 1.15 * pv99)) AS pv_limit_kw,
   round(1.12 * inverter_kw) AS battery_limit_kw,
-  round(greatest(inverter_kw, 1.2 * grid99)) AS grid_limit_kw,
+  round(greatest(2 * inverter_kw, 1.2 * grid99)) AS grid_limit_kw,
   CASE WHEN days < 30 THEN 'low' ELSE 'high' END AS confidence,
   days, bat99, pv99, grid99, now() AS computed_at
 FROM sized LEFT JOIN site_total st ON st.name = sized.name;
 
 -- Manual corrections. The battery is a weak signal when the battery is small relative to the inverter.
-UPDATE system_rating SET inverter_kw = 100, battery_limit_kw = 112, pv_limit_kw = 144, grid_limit_kw = 100,
+UPDATE system_rating SET inverter_kw = 100, battery_limit_kw = 112, pv_limit_kw = 200, grid_limit_kw = 200,
   confidence = 'manual'
 WHERE name = 'Trinity Holdings 2'; -- small battery (bat99 27 kW), but PV matches its 100 kW sibling
 
 -- A site total's rating is the sum of its units'.
 UPDATE system_rating r SET inverter_kw = u.kw, battery_limit_kw = round(1.12 * u.kw),
-  pv_limit_kw = round(greatest(1.44 * u.kw, 1.15 * r.pv99)), grid_limit_kw = round(greatest(u.kw, 1.2 * r.grid99))
+  pv_limit_kw = round(greatest(2 * u.kw, 1.15 * r.pv99)), grid_limit_kw = round(greatest(2 * u.kw, 1.2 * r.grid99))
 FROM (SELECT st.name, sum(r2.inverter_kw) AS kw FROM site_total st, unnest(st.units) t(unit)
       JOIN system_rating r2 ON r2.name = t.unit GROUP BY st.name) u
 WHERE r.name = u.name;
