@@ -2,6 +2,7 @@
 // a time. See data-debugger-plan.md.
 //
 //	data-debugger precompute   builds the sidecar database: system ratings, counter anomalies, out-of-sync ranges
+//	data-debugger clean        builds the cleaned counter dataset (see docs/clean-dataset-plan.md)
 //	data-debugger serve        serves the web UI and its API
 package main
 
@@ -16,10 +17,11 @@ import (
 	"syscall"
 )
 
-const usage = `usage: data-debugger <precompute|serve> [flags]
+const usage = `usage: data-debugger <precompute|clean|serve> [flags]
 
   precompute  build the sidecar database (system_rating, anomaly, sync_window) from the source archive
-  serve       serve the web UI and API over the source archive and the sidecar database
+  clean       build the cleaned counter dataset (counter_clean and friends), keeping review decisions
+  serve       serve the web UI and API over the source archive, the sidecar and the cleaned dataset
 
 Flags:
 `
@@ -45,6 +47,7 @@ func run(args []string) error {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage); fs.PrintDefaults() }
 	src := fs.String("src", "sunvolt-2026-12-08.duckdb", "source archive (opened read-only)")
 	db := fs.String("db", "sunvolt-2026-12-08-debugger.duckdb", "sidecar database")
+	cleanDB := fs.String("clean", "sunvolt-2026-12-08-clean.duckdb", "cleaned dataset database")
 	addr := fs.String("addr", "localhost:8080", "serve: listen address")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -57,8 +60,10 @@ func run(args []string) error {
 	switch cmd {
 	case "precompute":
 		return runPrecompute(ctx, log, *src, *db)
+	case "clean":
+		return runClean(ctx, log, *src, *db, *cleanDB)
 	case "serve":
-		return runServe(ctx, log, *src, *db, *addr)
+		return runServe(ctx, log, *src, *db, *cleanDB, *addr)
 	default:
 		fs.Usage()
 		return flag.ErrHelp

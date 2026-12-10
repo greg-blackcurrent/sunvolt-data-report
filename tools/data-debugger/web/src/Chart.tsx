@@ -7,7 +7,9 @@ import { Box, Paper, Text } from '@mantine/core';
 import { useElementSize } from '@mantine/hooks';
 import type { Anomaly, Series } from './api';
 import {
+  type Cleaned,
   type Energy,
+  FILLED_FLAGS,
   type Power,
   fmtHM,
   fmtTime,
@@ -26,6 +28,9 @@ interface Props {
   energy: Energy;
   view: View;
   showInst: boolean;
+  /** The cleaned counter, or null when the system isn't in the cleaned dataset. */
+  cleaned: Cleaned | null;
+  showClean: boolean;
   limitKw: number;
   anomalies: Anomaly[];
   highlight: Anomaly | null;
@@ -53,6 +58,8 @@ function Plot({
   energy,
   view,
   showInst,
+  cleaned,
+  showClean,
   limitKw,
   anomalies,
   highlight,
@@ -60,6 +67,7 @@ function Plot({
   onZoom,
   width,
 }: Props & { width: number }) {
+  const clean = showClean ? cleaned : null;
   const iw = width - M.l - M.r;
   const ih = HEIGHT - M.t - M.b;
   const [domainStart, domainEnd] = zoom ?? [s.dayStart, s.dayEnd];
@@ -85,17 +93,22 @@ function Plot({
         lo = Math.min(lo, v);
         hi = Math.max(hi, v);
       }
+      const c = clean?.rel[i] ?? null;
+      if (c !== null) {
+        lo = Math.min(lo, c);
+        hi = Math.max(hi, c);
+      }
     }
     if (hi - lo < 1) hi = lo + 1;
     const pad = (hi - lo) * 0.05;
     return [lo === 0 ? 0 : lo - pad, hi + pad];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, limitKw, s, energy, power, showInst, domainStart, domainEnd]);
+  }, [view, limitKw, s, energy, power, showInst, clean, domainStart, domainEnd]);
   const y = scaleLinear().domain(yDomain).range([ih, 0]);
   const yClamp = (v: number) => y(Math.max(yDomain[0], Math.min(yDomain[1], v)));
 
   const paths = useMemo(() => {
-    const out = { main: '', ticks: '', inst: '', virtual: '' };
+    const out = { main: '', ticks: '', inst: '', virtual: '', clean: '' };
     const n = s.t.length;
     // Sample ticks only once samples are far enough apart to tell apart.
     let inView = 0;
@@ -137,7 +150,34 @@ function Plot({
           open = true;
         }
       }
+      if (clean) {
+        let prev = NaN;
+        for (const sg of clean.segments) {
+          if (sg.t1 < domainStart || sg.t0 > domainEnd) {
+            prev = NaN;
+            continue;
+          }
+          const yy = yClamp(sg.kw).toFixed(1);
+          out.clean += sg.t0 === prev ? `V${yy}H${x(sg.t1).toFixed(1)}` : `M${x(sg.t0).toFixed(1)},${yy}H${x(sg.t1).toFixed(1)}`;
+          prev = sg.t1;
+        }
+      }
     } else {
+      if (clean) {
+        let open = false;
+        for (let i = 0; i < n; i++) {
+          const c = clean.rel[i];
+          if (c === null) {
+            // a gap in the cleaned data breaks the line
+            if (clean.flag[i] === 'gap') open = false;
+            continue;
+          }
+          const xx = x(s.t[i]).toFixed(1);
+          const yy = yClamp(c).toFixed(1);
+          out.clean += open ? `H${xx}V${yy}` : `M${xx},${yy}`;
+          open = true;
+        }
+      }
       let open = false;
       for (let i = 0; i < n; i++) {
         const r = energy.raw[i];
@@ -163,7 +203,7 @@ function Plot({
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s, power, energy, view, showInst, limitKw, domainStart, domainEnd, iw, yDomain[0], yDomain[1]]);
+  }, [s, power, energy, view, showInst, clean, limitKw, domainStart, domainEnd, iw, yDomain[0], yDomain[1]]);
 
   // Bad readings: zero and max64 on the x axis; out-of-range steps on the x axis in power view, and at their
   // (clamped) value in energy view.
@@ -179,6 +219,19 @@ function Plot({
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s, power, energy, view, domainStart, domainEnd, iw, yDomain[0], yDomain[1]]);
+
+  // Readings the cleaner filled (an estimate, not the reading): hollow squares on the cleaned line.
+  const filled = useMemo(() => {
+    if (!clean || view !== 'energy') return [];
+    const out: { x: number; y: number; key: number }[] = [];
+    for (let i = 0; i < s.t.length; i++) {
+      const c = clean.rel[i];
+      if (c === null || !visible(i) || !FILLED_FLAGS.has(clean.flag[i] ?? '')) continue;
+      out.push({ x: x(s.t[i]), y: yClamp(c), key: i });
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s, clean, view, domainStart, domainEnd, iw, yDomain[0], yDomain[1]]);
 
   // Instantaneous power above the limit: a marker on the top edge.
   const instOver = useMemo(() => {
@@ -271,6 +324,10 @@ function Plot({
             {paths.inst && <path d={paths.inst} fill="none" stroke={C.inst} strokeWidth={1.5} strokeOpacity={0.9} />}
             {paths.virtual && <path d={paths.virtual} fill="none" stroke={C.inst} strokeWidth={1.75} />}
             <path d={paths.main} fill="none" stroke={C.acc} strokeWidth={1.75} />
+            {paths.clean && <path d={paths.clean} fill="none" stroke={C.clean} strokeWidth={2} strokeDasharray="6 3" />}
+            {filled.map((f) => (
+              <rect key={f.key} x={f.x - 3} y={f.y - 3} width={6} height={6} fill={C.bg} stroke={C.clean} strokeWidth={1.5} />
+            ))}
             <path d={paths.ticks} fill="none" stroke={C.acc} strokeWidth={1} strokeOpacity={0.55} />
             {instOver.map((xx, k) => (
               <path key={k} d={`M${xx - 4},0L${xx + 4},0L${xx},7Z`} fill={C.inst} />
@@ -331,6 +388,7 @@ function Plot({
           energy={energy}
           view={view}
           limitKw={limitKw}
+          clean={clean}
           anomalies={anomalies}
           left={M.l + hoverX}
           flip={hoverX > iw - 260}
@@ -347,6 +405,7 @@ function Tooltip({
   energy,
   view,
   limitKw,
+  clean,
   anomalies,
   left,
   flip,
@@ -357,6 +416,7 @@ function Tooltip({
   energy: Energy;
   view: View;
   limitKw: number;
+  clean: Cleaned | null;
   anomalies: Anomaly[];
   left: number;
   flip: boolean;
@@ -401,6 +461,18 @@ function Tooltip({
       {row('Counter', acc === null ? '—' : `${acc.toLocaleString(undefined, { maximumFractionDigits: 3 })} kWh`)}
       {flag !== 'ok' && row('Flag', flagLabel[flag], flag === 'zero' ? C.zero : C.range)}
       {view === 'power' && row('Counter power', sg ? `${sg.kw.toFixed(1)} kW` : '—', C.acc)}
+      {clean && s.clean && (() => {
+        const cv = s.clean[i];
+        const cf = clean.flag[i];
+        const csg = view === 'power' ? (segmentAt(clean.segments, t) ?? segmentAt(clean.segments, t - 1)) : undefined;
+        const value =
+          cv === null
+            ? 'none'
+            : view === 'power'
+              ? `${csg ? csg.kw.toFixed(1) + ' kW' : '—'} (${cv.toLocaleString(undefined, { maximumFractionDigits: 3 })} kWh)`
+              : `${cv.toLocaleString(undefined, { maximumFractionDigits: 3 })} kWh`;
+        return row('Cleaned', `${value}${cf && cf !== 'ok' ? ` · ${cf.replace('_', ' ')}` : ''}`, C.clean);
+      })()}
       {row(
         'Instantaneous',
         inst === null ? '—' : `${inst.toFixed(1)} kW${instValid(s, i, limitKw) ? '' : ' (ignored)'}`,

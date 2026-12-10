@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 export type MetricKey = 'solar' | 'charge' | 'discharge' | 'import' | 'export';
 
@@ -39,6 +39,9 @@ export interface Series {
   acc: (number | null)[];
   /** Instantaneous power (kW). */
   inst: (number | null)[];
+  /** Cleaned counter value (kWh) and its flag, when the system is in the cleaned dataset. */
+  clean?: (number | null)[];
+  flag?: (string | null)[];
 }
 
 export type AnomalyClass = 'zero' | 'zero_leading' | 'max64' | 'blip' | 'reset' | 'jump' | 'out_of_sync';
@@ -125,4 +128,63 @@ export function limitFor(system: System | undefined, metric: Metric | undefined)
     case 'grid_limit_kw':
       return system.gridLimitKw;
   }
+}
+
+/** A reset, rewind or jump the cleaner stitched with an offset, waiting for (or after) a person's review. */
+export interface Stitch {
+  id: string;
+  /** System id. */
+  system: string;
+  metric: MetricKey;
+  class: 'reset' | 'rewind' | 'jump';
+  start: number;
+  end: number;
+  magnitudeKwh: number | null;
+  offsetKwh: number | null;
+  detectedBy: string | null;
+  /** The decision the current cleaned data was built with. */
+  status: 'unreviewed' | 'confirmed' | 'rejected';
+  /** The latest review, which takes effect on the next clean run. */
+  decision: 'confirm' | 'reject' | null;
+  reviewedBy: string | null;
+  reviewedAt: number | null;
+  detail: unknown;
+}
+
+export interface Stitches {
+  /** False when there is no cleaned dataset, or this system isn't in it. */
+  available: boolean;
+  generatedAt: string | null;
+  stitches: Stitch[];
+}
+
+export const useStitches = (system: string | null) =>
+  useQuery({
+    queryKey: ['stitches', system],
+    queryFn: () => get<Stitches>(`/api/stitches?system=${encodeURIComponent(system!)}`),
+    enabled: !!system,
+  });
+
+/** Every system's stitches. */
+export const useAllStitches = (enabled: boolean) =>
+  useQuery({ queryKey: ['stitches', '*'], queryFn: () => get<Stitches>('/api/stitches'), enabled });
+
+/** Whether a stitch's latest review differs from the decision the cleaned data was built with. */
+export const reviewPending = (s: Stitch) =>
+  (s.decision === null ? 'unreviewed' : s.decision === 'confirm' ? 'confirmed' : 'rejected') !== s.status;
+
+export function useReview() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (r: { system: string; metric: MetricKey; start: number; decision: 'confirm' | 'reject' | 'clear' }) => {
+      const res = await fetch('/api/review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(r),
+      });
+      if (!res.ok) throw new Error(await res.text());
+    },
+    // Both the system's list and the fleet list show the review.
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['stitches'] }),
+  });
 }

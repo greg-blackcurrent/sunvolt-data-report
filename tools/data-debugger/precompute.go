@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -282,9 +283,23 @@ func detectAll(ctx context.Context, log *slog.Logger, db *sql.DB, systems []rate
 				r := result{sys: sys, err: err}
 				if err == nil {
 					r.readings = len(series[0].T)
+					// duplicates and stale snapshots are found across counters, and the counter detector skips them
+					vs := make([][]float64, len(series))
+					for k := range series {
+						vs[k] = series[k].V
+					}
+					dup, stale := detect.SystemMasks(series[0].T, vs)
+					skip := make([]bool, len(dup))
+					for i := range skip {
+						skip[i] = dup[i] || stale[i]
+					}
 					for k, m := range metrics {
+						series[k].Skip = skip
 						p := detect.CleanInst(series[k], sys.limits[k])
 						evs := detect.Counter(series[k], p, sys.limits[k])
+						if slices.Contains(detect.Block[:], k) {
+							evs = append(evs, detect.StaleEvents(series[k], dup, stale)...)
+						}
 						wins, ranges, base := detect.Sync(series[k], p, evs)
 						r.metrics = append(r.metrics, detected{m.Key, append(evs, ranges...), wins, base})
 					}

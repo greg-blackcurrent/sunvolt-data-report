@@ -1,0 +1,7 @@
+[{"name":"Rodger-Lamb","limits":[100.0,56.0,56.0,100.0,100.0],"inst_fill":[true,true,true,true,true]},
+{"name":"Baron-Farm","limits":[100.0,56.0,56.0,100.0,100.0],"inst_fill":[true,true,true,true,false]},
+{"name":"Pouarua-Farm-E","limits":[100.0,56.0,56.0,100.0,100.0],"inst_fill":[true,true,true,true,true]},
+{"name":"Pouarua-Farm-J","limits":[200.0,112.0,112.0,200.0,200.0],"inst_fill":[true,true,true,true,true]},
+{"name":"FLO","limits":[300.0,168.0,168.0,300.0,300.0],"inst_fill":[true,true,true,true,true]},
+{"name":"Bellevue-Farms","limits":[201.0,112.0,112.0,200.0,200.0],"inst_fill":[true,true,true,true,true]},
+{"name":"Mundtville-826","limits":[203.0,112.0,112.0,200.0,200.0],"inst_fill":[true,true,true,true,true]}]

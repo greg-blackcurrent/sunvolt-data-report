@@ -246,14 +246,27 @@ func TestEnergyStepThatStays(t *testing.T) {
 	}
 }
 
-// A counter that switches to a garbage scale jumps on every step: one merged jump, not hundreds.
-func TestGarbageScaleMerges(t *testing.T) {
+// A counter that switches to a garbage scale (NZGB-Hastings import, about 1.36e15) is invalid from then on:
+// one overflow event, not hundreds of jumps.
+func TestGarbageScale(t *testing.T) {
 	s := steady(500, 60)
 	for i := 200; i < 500; i++ {
 		s.V[i] = 1.3e15 + float64(i)*2.8e10
 	}
+	e := only(t, run(s, 112), "wrap32", "long", "value")
+	if e.Readings != 300 {
+		t.Fatalf("got %+v", e)
+	}
+}
+
+// Steps at a smaller scale that keep coming less than an hour apart merge into one jump.
+func TestJumpsMerge(t *testing.T) {
+	s := steady(500, 60)
+	for i := 200; i < 500; i++ {
+		s.V[i] += float64(i-199) * 1000
+	}
 	e := only(t, run(s, 112), "jump", "", "rate")
-	if e.Readings != 300 || e.Detail["steps"] != 300 {
+	if e.Readings != 300 || len(e.Idx) != 300 {
 		t.Fatalf("got %+v", e)
 	}
 }

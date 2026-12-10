@@ -23,9 +23,13 @@ import { useWindowEvent } from '@mantine/hooks';
 import {
   type Anomaly,
   type MetricKey,
+  type Stitch,
   limitFor,
+  reviewPending,
   useAnomalies,
   useBaselines,
+  useAllStitches,
+  useStitches,
   useDays,
   useMetrics,
   useSeries,
@@ -33,15 +37,20 @@ import {
 } from './api';
 import { Chart, type View } from './Chart';
 import { AnomalyTable } from './AnomalyTable';
-import { type PowerMode, computeEnergy, computePower, nzDay } from './series';
+import { StitchTable } from './StitchTable';
+import { FleetStitchTable } from './FleetStitchTable';
+import { type PowerMode, computeCleaned, computeEnergy, computePower, nzDay } from './series';
 import { C } from './style';
 
 const DEFAULT_SYSTEM = 'Pouarua-Farm-E';
 // Classes the chart already marks reading by reading, so they get no shaded band.
 const POINT_CLASSES = new Set(['zero', 'zero_leading', 'max64']);
 
-// The view is kept in the URL (?system=&day=&metric=&view=&mode=&inst=), so it can be shared or bookmarked.
+// The view is kept in the URL (?system=&day=&metric=&view=&mode=&inst=&clean=&tab=), so it can be shared or bookmarked.
 const initial = new URLSearchParams(window.location.search);
+
+type Tab = 'anomalies' | 'stitches' | 'fleet';
+const TABS: Tab[] = ['anomalies', 'stitches', 'fleet'];
 
 export function App() {
   const systems = useSystems();
@@ -52,6 +61,9 @@ export function App() {
   const [view, setView] = useState<View>(initial.get('view') === 'energy' ? 'energy' : 'power');
   const [mode, setMode] = useState<PowerMode>(initial.get('mode') === 'pairwise' ? 'pairwise' : 'changes');
   const [showInst, setShowInst] = useState(initial.get('inst') !== '0');
+  const [showClean, setShowClean] = useState(initial.get('clean') !== '0');
+  const [tab, setTab] = useState<Tab>(TABS.find((t) => t === initial.get('tab')) ?? 'anomalies');
+  const [selectedStitch, setSelectedStitch] = useState<Stitch | null>(null);
   const [zoom, setZoom] = useState<[number, number] | null>(null);
   const [selected, setSelected] = useState<Anomaly | null>(null);
 
@@ -73,8 +85,10 @@ export function App() {
     if (!system) return;
     const p = new URLSearchParams({ system: system.name, day, metric, view, mode });
     if (!showInst) p.set('inst', '0');
+    if (!showClean) p.set('clean', '0');
+    if (tab !== 'anomalies') p.set('tab', tab);
     window.history.replaceState(null, '', `?${p}`);
-  }, [system, day, metric, view, mode, showInst]);
+  }, [system, day, metric, view, mode, showInst, showClean, tab]);
   useEffect(() => {
     if (system && (day < system.firstDay || day > system.lastDay)) setDay(system.lastDay);
   }, [system, day]);
@@ -85,6 +99,10 @@ export function App() {
   const series = useSeries(systemId, day, metric);
   const anomalies = useAnomalies(systemId);
   const baselines = useBaselines(systemId);
+  const stitches = useStitches(systemId);
+  const allStitches = useAllStitches(tab === 'fleet');
+  const toReview = stitches.data?.stitches.filter((s) => s.decision === null && s.status === 'unreviewed').length ?? 0;
+  const pendingRuns = stitches.data?.stitches.filter(reviewPending).length ?? 0;
   const baseline = baselines.data?.find((b) => b.metric === metric);
 
   const power = useMemo(
@@ -97,6 +115,8 @@ export function App() {
     const flags = mode === 'changes' && power ? power.flags : computePower(series.data, limitKw, 'changes').flags;
     return computeEnergy(series.data, flags, limitKw);
   }, [series.data, power, mode, limitKw]);
+
+  const cleaned = useMemo(() => (series.data ? computeCleaned(series.data, mode) : null), [series.data, mode]);
 
   const dayAnomalies = useMemo(() => {
     const s = series.data;
@@ -121,6 +141,13 @@ export function App() {
     setSelected(a);
     setMetric(a.metric);
     setDay(nzDay(a.start));
+  };
+  const selectStitch = (s: Stitch) => {
+    setSelectedStitch(s);
+    setSystemId(s.system);
+    setSelected(null);
+    setMetric(s.metric);
+    setDay(nzDay(s.start));
   };
 
   if (systems.error) return <Alert color="red" m="md">{String(systems.error)}</Alert>;
@@ -173,6 +200,7 @@ export function App() {
                 if (v) {
                   setSystemId(v);
                   setSelected(null);
+                  setSelectedStitch(null);
                 }
               }}
               data={systems.data.map((s) => ({
@@ -250,11 +278,23 @@ export function App() {
               checked={showInst}
               onChange={(e) => setShowInst(e.currentTarget.checked)}
             />
+            <Tooltip
+              label="This system or counter isn't in the cleaned dataset"
+              disabled={!!cleaned || !series.data}
+            >
+              <Switch
+                mb={8}
+                label="Cleaned"
+                checked={showClean && !!cleaned}
+                disabled={!cleaned}
+                onChange={(e) => setShowClean(e.currentTarget.checked)}
+              />
+            </Tooltip>
           </Group>
 
           <Paper withBorder p="sm">
             <Group justify="space-between" mb={4} wrap="wrap">
-              <Legend view={view} showInst={showInst} limitKw={limitKw} />
+              <Legend view={view} showInst={showInst} showClean={showClean && !!cleaned} limitKw={limitKw} />
               <Group gap="sm">
                 {series.isFetching && <Loader size="xs" />}
                 <Text size="xs" c="dimmed">
@@ -280,6 +320,8 @@ export function App() {
                 energy={energy}
                 view={view}
                 showInst={showInst}
+                cleaned={cleaned}
+                showClean={showClean}
                 limitKw={limitKw}
                 anomalies={dayAnomalies}
                 highlight={selected}
@@ -290,20 +332,54 @@ export function App() {
           </Paper>
 
           <Paper withBorder p="sm">
-            <Title order={5} mb="xs">
-              Anomalies
-            </Title>
-            {anomalies.data ? (
-              <AnomalyTable
-                anomalies={anomalies.data}
-                metrics={metrics.data}
-                metric={metric}
-                selected={selected}
-                onSelect={selectAnomaly}
-              />
-            ) : (
-              <Loader size="sm" />
-            )}
+            <SegmentedControl
+              mb="xs"
+              value={tab}
+              onChange={(v) => setTab(v as Tab)}
+              data={[
+                { value: 'anomalies', label: 'Anomalies' },
+                {
+                  value: 'stitches',
+                  label: `Stitches${toReview ? ` · ${toReview} to review` : ''}${pendingRuns ? ` · ${pendingRuns} not applied` : ''}`,
+                },
+                { value: 'fleet', label: 'All stitches' },
+              ]}
+            />
+            {tab === 'anomalies' &&
+              (anomalies.data ? (
+                <AnomalyTable
+                  anomalies={anomalies.data}
+                  metrics={metrics.data}
+                  metric={metric}
+                  selected={selected}
+                  onSelect={selectAnomaly}
+                />
+              ) : (
+                <Loader size="sm" />
+              ))}
+            {tab === 'stitches' &&
+              (stitches.data ? (
+                <StitchTable
+                  data={stitches.data}
+                  metrics={metrics.data}
+                  selected={selectedStitch}
+                  onSelect={selectStitch}
+                />
+              ) : (
+                <Loader size="sm" />
+              ))}
+            {tab === 'fleet' &&
+              (allStitches.data ? (
+                <FleetStitchTable
+                  data={allStitches.data}
+                  systems={systems.data}
+                  metrics={metrics.data}
+                  selected={selectedStitch}
+                  onSelect={selectStitch}
+                />
+              ) : (
+                <Loader size="sm" />
+              ))}
           </Paper>
         </Stack>
       </AppShell.Main>
@@ -311,7 +387,17 @@ export function App() {
   );
 }
 
-function Legend({ view, showInst, limitKw }: { view: View; showInst: boolean; limitKw: number }) {
+function Legend({
+  view,
+  showInst,
+  showClean,
+  limitKw,
+}: {
+  view: View;
+  showInst: boolean;
+  showClean: boolean;
+  limitKw: number;
+}) {
   const line = (color: string, label: string, dashed = false) => (
     <Group gap={6} wrap="nowrap">
       <svg width={18} height={8}>
@@ -332,6 +418,7 @@ function Legend({ view, showInst, limitKw }: { view: View; showInst: boolean; li
     <Group gap="md" wrap="wrap">
       {line(C.acc, view === 'power' ? 'Counter power' : 'Counter since midnight')}
       {showInst && line(C.inst, view === 'power' ? 'Instantaneous' : 'Virtual (integrated instantaneous)')}
+      {showClean && line(C.clean, view === 'power' ? 'Cleaned counter power' : 'Cleaned since midnight (□ filled)', true)}
       {view === 'power' && line(C.range, `Limit ${limitKw} kW`, true)}
       {dot(C.zero, 'Zero reading')}
       {dot(C.range, 'Out of range / 64-bit max')}

@@ -4,6 +4,8 @@ package main
 type metric struct {
 	Key   string `json:"key"`
 	Label string `json:"label"`
+	// Tag is the portal's name for the counter, used as the metric in the cleaned dataset.
+	Tag string `json:"tag"`
 	// AccField is the payload field holding the lifetime counter (kWh).
 	AccField string `json:"accField"`
 	// InstSQL is a SQL expression over inverter_data giving instantaneous power in kW (>= 0), or NULL when the
@@ -14,17 +16,17 @@ type metric struct {
 }
 
 var metrics = []metric{
-	{"solar", "Solar", "TotalAccumulatedSolar",
+	{"solar", "Solar", "pv_kwh", "TotalAccumulatedSolar",
 		"(coalesce(payload.Ppv1Wattage::DOUBLE, 0) + coalesce(payload.Ppv2Wattage::DOUBLE, 0)" +
 			" + coalesce(payload.Ppv3Wattage::DOUBLE, 0)) / 1000",
 		"pv_limit_kw"},
-	{"charge", "Charge", "AccumulatedLifetimeCharge",
+	{"charge", "Charge", "charge_kwh", "AccumulatedLifetimeCharge",
 		"greatest(payload.BatteryWattage::DOUBLE, 0) / 1000", "battery_limit_kw"},
-	{"discharge", "Discharge", "AccumulatedLifetimeDischarge",
+	{"discharge", "Discharge", "discharge_kwh", "AccumulatedLifetimeDischarge",
 		"greatest(-payload.BatteryWattage::DOUBLE, 0) / 1000", "battery_limit_kw"},
-	{"import", "Import", "TotalAccumulativePowerFromGrid",
+	{"import", "Import", "import_kwh", "TotalAccumulativePowerFromGrid",
 		"greatest(payload.GridWattage::DOUBLE, 0) / 1000", "grid_limit_kw"},
-	{"export", "Export", "TotalAccumulativePowerToGrid",
+	{"export", "Export", "export_kwh", "TotalAccumulativePowerToGrid",
 		"greatest(-payload.GridWattage::DOUBLE, 0) / 1000", "grid_limit_kw"},
 }
 

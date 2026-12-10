@@ -100,6 +100,34 @@ export function computePower(s: Series, limitKw: number, mode: PowerMode): Power
   return { flags, segments };
 }
 
+/** The cleaned counter, as drawn: power segments, and kWh since the day's first cleaned value. */
+export interface Cleaned {
+  segments: Segment[];
+  rel: (number | null)[];
+  /** Flags the cleaner gave each reading (ok, filled_inst, interpolated, deleted, gap, ...). */
+  flag: (string | null)[];
+}
+
+/** Flags whose cleaned value is an estimate rather than the reading. */
+export const FILLED_FLAGS = new Set(['filled_inst', 'interpolated']);
+
+/** The cleaned counter for the chart, or null when the system isn't in the cleaned dataset. */
+export function computeCleaned(s: Series, mode: PowerMode): Cleaned | null {
+  if (!s.clean || !s.flag) return null;
+  // Cleaned values never fall, and a catch-up after an outage may be faster than the limit, so nothing is
+  // flagged out of range here.
+  const { segments } = computePower({ ...s, acc: s.clean }, Infinity, mode);
+  let base: number | null = null;
+  for (let i = 0; i < s.t.length; i++) {
+    if (s.t[i] >= s.dayStart && s.clean[i] !== null) {
+      base = s.clean[i];
+      break;
+    }
+  }
+  const rel = s.clean.map((v) => (v === null || base === null ? null : v - base));
+  return { segments, rel, flag: s.flag };
+}
+
 /** Whether instantaneous power at reading i can be trusted. */
 export function instValid(s: Series, i: number, limitKw: number): boolean {
   const p = s.inst[i];

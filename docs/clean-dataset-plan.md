@@ -163,6 +163,47 @@ shows that a run is needed.
    list to the anomaly table, with Confirm and Reject (see Review).
 5. **Hand-off:** document the tables for the data-model work, and port the same rules to ingest.
 
+## Status (2026-12-10)
+
+Built: `make debugger-clean` (about 4 minutes, 3.9 GB peak) writes `sunvolt-2026-12-08-clean.duckdb`, and the
+debugger shows the cleaned line and the stitch review list with Confirm, Reject and Undo.
+
+First run:
+- `counter_clean`: 62.0M rows over 74 systems. No duplicate keys, and no falls.
+- Flags: ok 61.94M, gap 4.77M (4.73M of them zeros from counters that stopped being reported), commissioning
+  601k, duplicate 75k, filled_inst 62k, deleted 6.5k, interpolated 5.9k.
+- 365 stitches, all unreviewed: 179 resets (median offset 233 kWh), 95 rewinds (median 3.9 kWh) and 91
+  jumps (median 850 kWh).
+- 85 monotonic guard hits, 82 of them on CB-Farms solar, each at most 0.3 kWh.
+- Days where the counter agrees with integrated instantaneous energy within 5%: 84.28% raw, 84.38%
+  cleaned. Days that are way off: 567 raw, 518 cleaned. Most of the rest are the out-of-sync scope
+  differences, which cleaning doesn't change.
+
+Changes from the plan, made while building:
+- **No primary key on `counter_clean`.** Indexing 62M rows is costly. Uniqueness is enforced while writing,
+  and checked.
+- **Duplicates** are out-of-order records: within 60 s of the last kept reading, with no counter newer and
+  at least one older. "Half a polling interval" broke when polling changed (113k false duplicates on
+  Aspara-Pacific).
+- **Returns:** within 1 h, a return must land on the last value plus instantaneous energy, within the
+  tolerance. Later, it must also be a sudden step back of at least half the fault.
+- **Overflow:** any value at or above 2³²/20 is `invalid` (`wrap32`), as is a step of a whole number of
+  wraps.
+- **Resolution** estimates ignore steps over 5 kWh and are capped at 1 kWh (Baron-Farm's export flip-flops
+  had inflated its slack).
+- **A counter is used** when at least 10% of its readings are valid. Zero or missing runs of an hour or
+  more don't trigger the whole-record rule; they had cascaded into millions of gaps on units that stopped
+  reporting grid counters.
+- **Stale snapshots** match on the solar/charge/discharge triple, since import and export keep counting.
+- **A removed reading's flag is the outcome** (`deleted`, `filled_inst`, `interpolated` or `gap`), not the
+  reason. The reason is in the debugger's anomaly table: new classes `stale`, `rewind` and `wrap32`.
+- Two of the plan's examples turned out different: Rodger-Lamb 2026-09-16 is a two-reading blip of foreign
+  values during commissioning, and the duplicates are on FLO (a site total), not FLO-ETC100.
+
+Next: review the 365 stitches in the debugger's "All stitches" tab, which lists every system's and sorts the
+largest offsets first (AgVance-TeAwamutu import +53,359 kWh, Neer-ChesterRd export +41,655 kWh), then rerun
+`make debugger-clean`.
+
 ## Open questions
 
 1. **Site totals:** if consumers need them later, rebuild them by summing the cleaned units.

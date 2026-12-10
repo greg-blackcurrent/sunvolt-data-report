@@ -4,6 +4,7 @@ import type { Anomaly, AnomalyClass } from './api';
 export const C = {
   acc: 'var(--mantine-color-blue-6)',
   inst: 'var(--mantine-color-grape-5)',
+  clean: 'var(--mantine-color-teal-6)',
   zero: 'var(--mantine-color-red-6)',
   range: 'var(--mantine-color-orange-6)',
   grid: 'var(--mantine-color-default-border)',

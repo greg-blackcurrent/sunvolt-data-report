@@ -39,9 +39,11 @@ type server struct {
 
 	// systemRange holds each system's first and last reading (epoch ms), read once at startup.
 	systemRange map[string][2]int64
+
+	clean *cleanStore
 }
 
-func runServe(ctx context.Context, log *slog.Logger, srcPath, sidecarPath, addr string) error {
+func runServe(ctx context.Context, log *slog.Logger, srcPath, sidecarPath, cleanPath, addr string) error {
 	loc, err := time.LoadLocation(nzLocation)
 	if err != nil {
 		return fmt.Errorf("load timezone: %w", err)
@@ -68,7 +70,7 @@ func runServe(ctx context.Context, log *slog.Logger, srcPath, sidecarPath, addr 
 	db := sql.OpenDB(connector)
 	defer db.Close()
 
-	s := &server{db: db, log: log, loc: loc, sidecarPath: sidecarPath}
+	s := &server{db: db, log: log, loc: loc, sidecarPath: sidecarPath, clean: newCleanStore(cleanPath)}
 	if err := s.reloadSidecar(ctx); err != nil {
 		return err
 	}
@@ -89,6 +91,8 @@ func runServe(ctx context.Context, log *slog.Logger, srcPath, sidecarPath, addr 
 	mux.HandleFunc("GET /api/series", s.handleSeries)
 	mux.HandleFunc("GET /api/anomalies", s.handleAnomalies)
 	mux.HandleFunc("GET /api/baselines", s.handleBaselines)
+	mux.HandleFunc("GET /api/stitches", s.handleStitches)
+	mux.HandleFunc("POST /api/review", s.handleReview)
 	mux.Handle("GET /", spaHandler(dist))
 
 	httpServer := &http.Server{Addr: addr, Handler: mux}
@@ -330,6 +334,10 @@ type seriesJSON struct {
 	T        []int64    `json:"t"`
 	Acc      []*float64 `json:"acc"`
 	Inst     []*float64 `json:"inst"`
+	// Clean and Flag are the cleaned value and its flag for each reading, from the cleaned dataset. They are
+	// left out when the system or counter isn't in it.
+	Clean []*float64 `json:"clean,omitempty"`
+	Flag  []*string  `json:"flag,omitempty"`
 }
 
 // handleSeries returns one metric's readings for one NZ day. It adds the last good reading before midnight and
@@ -382,6 +390,22 @@ func (s *server) handleSeries(w http.ResponseWriter, r *http.Request) {
 	if err := rows.Err(); err != nil {
 		httpError(w, s.log, err)
 		return
+	}
+	if len(out.T) > 0 {
+		from, to := time.UnixMilli(out.T[0]), time.UnixMilli(out.T[len(out.T)-1]+1)
+		points, err := s.cleanSeries(ctx, q.Get("system"), m.Tag, from, to)
+		if err != nil {
+			httpError(w, s.log, err)
+			return
+		}
+		if len(points) > 0 {
+			out.Clean, out.Flag = make([]*float64, len(out.T)), make([]*string, len(out.T))
+			for i, t := range out.T {
+				if p, ok := points[t]; ok {
+					out.Clean[i], out.Flag[i] = p.value, &p.flag
+				}
+			}
+		}
 	}
 	writeJSON(w, out)
 }
