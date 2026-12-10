@@ -5,7 +5,7 @@
 import { useMemo, useState } from 'react';
 import { Alert, Chip, Code, Group, ScrollArea, SegmentedControl, Select, Table, Text, TextInput, UnstyledButton } from '@mantine/core';
 import { type Metric, type Stitch, type Stitches, type System, reviewPending, useReview } from './api';
-import { fmtDateTime } from './series';
+import { fmtTime, nzDay } from './series';
 import { ReviewButtons, StatusCell, kwh } from './StitchTable';
 
 const CLASSES: Stitch['class'][] = ['reset', 'rewind', 'jump'];
@@ -18,7 +18,7 @@ interface Props {
   onSelect: (s: Stitch) => void;
 }
 
-type SortKey = 'system' | 'start' | 'metric' | 'class' | 'step' | 'offset' | 'detectedBy' | 'status';
+type SortKey = 'system' | 'start' | 'readings' | 'metric' | 'class' | 'step' | 'offset' | 'detectedBy' | 'status';
 
 interface Column {
   key: SortKey;
@@ -40,7 +40,8 @@ export function FleetStitchTable({ data, systems, metrics, selected, onSelect }:
   const label = (k: string) => metrics.find((m) => m.key === k)?.label ?? k;
   const columns: Column[] = [
     { key: 'system', label: 'System', value: (s) => name.get(s.system) ?? s.system },
-    { key: 'start', label: 'Start', value: (s) => s.start },
+    { key: 'start', label: 'Time range', title: 'NZ time. Sorted by start', value: (s) => s.start },
+    { key: 'readings', label: 'Readings', numeric: true, title: 'Readings the event spans', value: (s) => s.readings },
     { key: 'metric', label: 'Metric', value: (s) => label(s.metric) },
     { key: 'class', label: 'Class', value: (s) => s.class },
     {
@@ -201,7 +202,10 @@ export function FleetStitchTable({ data, systems, metrics, selected, onSelect }:
                 bg={selected?.id === s.id ? 'var(--mantine-primary-color-light)' : undefined}
               >
                 <Table.Td>{name.get(s.system) ?? s.system}</Table.Td>
-                <Table.Td ff="monospace">{fmtDateTime(s.start)}</Table.Td>
+                <Table.Td ff="monospace">{timeRange(s)}</Table.Td>
+                <Table.Td ta="right" ff="monospace">
+                  {s.readings}
+                </Table.Td>
                 <Table.Td>{label(s.metric)}</Table.Td>
                 <Table.Td>{s.class}</Table.Td>
                 <Table.Td ta="right" ff="monospace">
@@ -229,4 +233,11 @@ export function FleetStitchTable({ data, systems, metrics, selected, onSelect }:
       </ScrollArea.Autosize>
     </>
   );
+}
+
+/** Start, and end when it differs: just the time on the same NZ day, otherwise the date too. */
+function timeRange(s: Stitch): string {
+  const start = `${nzDay(s.start)} ${fmtTime(s.start)}`;
+  if (s.end === s.start) return start;
+  return `${start} – ${nzDay(s.end) === nzDay(s.start) ? fmtTime(s.end) : `${nzDay(s.end)} ${fmtTime(s.end)}`}`;
 }

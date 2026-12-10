@@ -115,6 +115,7 @@ type stitchJSON struct {
 	Class        string   `json:"class"`
 	Start        int64    `json:"start"`
 	End          int64    `json:"end"`
+	Readings     int      `json:"readings"`
 	MagnitudeKWh *float64 `json:"magnitudeKwh"`
 	OffsetKWh    *float64 `json:"offsetKwh"`
 	DetectedBy   *string  `json:"detectedBy"`
@@ -163,7 +164,7 @@ func (s *server) handleStitches(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Available = n > 0
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT e.event_id, e.system_id, e.metric, e.class, epoch_ms(e.start_ts), epoch_ms(e.end_ts), e.magnitude_kwh, e.offset_kwh,
+		SELECT e.event_id, e.system_id, e.metric, e.class, epoch_ms(e.start_ts), epoch_ms(e.end_ts), e.readings, e.magnitude_kwh, e.offset_kwh,
 			e.detected_by, e.status, r.decision, r.reviewed_by, epoch_ms(r.reviewed_at), coalesce(e.detail::VARCHAR, 'null')
 		FROM cleandb.counter_events e
 		LEFT JOIN cleandb.counter_review r USING (system_id, metric, start_ts)
@@ -177,7 +178,7 @@ func (s *server) handleStitches(w http.ResponseWriter, r *http.Request) {
 		var st stitchJSON
 		var tag, detail string
 		var mag, off sql.NullFloat64
-		if err := rows.Scan(&st.ID, &st.System, &tag, &st.Class, &st.Start, &st.End, &mag, &off, &st.DetectedBy, &st.Status,
+		if err := rows.Scan(&st.ID, &st.System, &tag, &st.Class, &st.Start, &st.End, &st.Readings, &mag, &off, &st.DetectedBy, &st.Status,
 			&st.Decision, &st.ReviewedBy, &st.ReviewedAt, &detail); err != nil {
 			httpError(w, s.log, err)
 			return

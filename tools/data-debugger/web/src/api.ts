@@ -139,6 +139,8 @@ export interface Stitch {
   class: 'reset' | 'rewind' | 'jump';
   start: number;
   end: number;
+  /** Readings the event spans. */
+  readings: number;
   magnitudeKwh: number | null;
   offsetKwh: number | null;
   detectedBy: string | null;
