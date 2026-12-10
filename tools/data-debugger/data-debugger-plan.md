@@ -232,6 +232,18 @@ What changes, and why:
 5. **Drop the *sustained* merge.** It existed to hide runs of over-limit rises caused by wrong limits (171 of 202
    on Gavins-Goats, a 2×100 kW total). With correct limits, a sustained over-limit run is a real anomaly.
 
+Added while building (see `detect/`):
+- **Rate margin.** The rate check allows 1.5× the system limit. Without it, timestamp jitter at full output
+  gave 20 kW systems hundreds of false jumps. Smaller faults are left to the energy check.
+- **Energy-check failures that never return aren't events.** They are usually instantaneous power that is wrong
+  (Gavins-Goats export reads 0 while the counter rises normally), which shows up as out-of-sync instead. Their
+  return search is capped at 24 hours.
+- **A blip's return allows for energy produced since the bad reading.** Without that, small blips never return,
+  because the counter keeps rising past the bad value.
+- **Jumps or resets less than 1 hour apart merge into one event** (still `jump` or `reset`, with
+  `detail.steps`). NZGB-Hastings import switches to a garbage scale (about 1.36e15) on 2026-06-08 and jumps on
+  every step after it: 370 events became a handful.
+
 Check the port against JS: run both on the 2026-12-08 archive with JS limits forced to match, and diff the
 event lists. Then compare the new detector against JS and review the differences on a few systems.
 
@@ -244,23 +256,21 @@ doesn't):
   than 10 minutes
 - `E_acc`: the counter delta over the same intervals, using good readings only
 - Flag a window when `|E_inst - E_acc| > max(2 kWh, 20% of max(E_inst, E_acc))`.
-- Merge 2+ consecutive flagged windows into one range. Store the mean and peak diff.
+- Merge consecutive flagged windows into one range, if it lasts at least 30 minutes from first to last window
+  start. With overlapping windows, one bad interval flags 6 windows in a row.
 - Skip windows that overlap a counter anomaly or have too little data (below about 50% coverage).
 
 Store the per-window diffs too (`sync_window`), so the thresholds can be tuned without recomputing everything.
+Only windows with at least 0.1 kWh are kept; that is still 7.9M rows, so query it by `battery_id` and `metric`.
 
-### 4. Day index
-
-One row per system, local day and metric: reading count, first and last reading, and anomaly count. This
-drives the calendar dots and the system list.
+Day index: dropped. `/api/days` counts readings and anomalies per NZ day on the fly (about 50 ms).
 
 ### Tables (`sunvolt-2026-12-08-debugger.duckdb`)
 
 ```sql
 system_rating(...)   -- see System ratings (exists)
-anomaly(battery_id, metric, class, level, detected_by, start_ts, end_ts, readings, magnitude, detail JSON)
+anomaly(battery_id, metric, class, level, detected_by, start_ts, end_ts, readings, magnitude_kwh, detail JSON)
 sync_window(battery_id, metric, start_ts, end_ts, e_inst_kwh, e_acc_kwh, coverage)
-day_index(battery_id, day DATE, metric, readings, first_ts, last_ts, anomalies)
 meta(key, value)     -- source db path, generated_at, thresholds used
 ```
 
@@ -285,17 +295,43 @@ needs no round trip.
 a starting point.
 
 
-## Milestones
+## Status (2026-12-10)
 
-1. ~~System ratings~~ (done: `sql/system_rating.sql`).
-2. Go server and Vite scaffold, `/api/systems`, `/api/series`, the chart with controls (Power view, both
-   calculation modes), and bad-reading marks.
-3. Instantaneous power series and toggle, the Accumulator view, and the virtual accumulator.
-4. Go detector (port, then the changes above), diff against JS, then the `anomaly` table, chart shading and
-   jump-to-day.
-5. Out-of-sync windows and ranges, then tune the thresholds on known systems (Gavins-Goats, Pouarua-Farm-E,
-   Fairbank-Farms, Kaiwaiwai-Farms).
-6. Day index, calendar dots, brush zoom, and polish.
+Built: precompute (ratings, detector, out-of-sync), the server, and the UI with both views, both power modes,
+anomaly bands, the anomaly table with jump-to-day, calendar dots, drag-to-zoom, keyboard navigation and URL
+state. See [README.md](README.md) to run it.
+
+First precompute (6 minutes), compared with the JS fleet report:
+
+| Class | Detected by | Events | JS |
+|---|---|---|---|
+| Zero runs | value | 10,392 | 10,393 |
+| Not counting yet | value | 313 | — |
+| 64-bit max runs | value | 20 | 20 |
+| Blips | rate | 2,687 | 2,932 |
+| Blips | energy | 191 | — |
+| Resets | rate | 168 | 112 |
+| Jumps | rate | 65 | 224 + 202 sustained |
+| Out of sync | sync | 2,759 on 68 systems | — |
+
+UI decisions made while building:
+- **Instantaneous power is joined linearly**, since it is a point sample. A step-after line made it look one
+  interval behind the counter power.
+- **No bands for zero, 64-bit max or not-counting-yet runs.** The chart marks them reading by reading, and on
+  systems like Fairbank-Farms the bands covered the chart. The table hides zero runs by default for the same
+  reason (its chip still shows the count).
+- **Sample ticks are drawn only when samples are at least 4 px apart.** Otherwise they smear into the line.
+- **Sidecar reload.** The server copies `system_rating` and `anomaly` into memory and reloads them when the
+  sidecar file changes, so precompute can run while it serves.
+
+Next:
+- Tune the out-of-sync thresholds with `sync_window`. Grid metrics dominate (export 1,000 and import 742
+  ranges), and several of the top systems are sub-units or site totals, so some may be the counter and
+  `GridWattage` measuring different scopes rather than faults.
+- AgVance-Rolleston1: its grid counters look like the site's meter (export at 95–130 kW midday on a 50 kW
+  PV-only unit). Its grid limit should come from the counter, not `GridWattage`.
+- 18 systems have no rating and are skipped. Most are duplicate rows with no readings (NZGB-Hastings-1 and -2
+  each have an empty twin).
 
 
 ## Open questions
@@ -304,5 +340,3 @@ a starting point.
 - Out-of-sync and expected-energy tolerances: settle after looking at the `sync_window` distributions.
 - Gavins-Goats: is the gap between instantaneous power and the counter a counter fault or a measurement
   difference? Check when the tool is up.
-- Should the selected system, day and metric go in the URL so views can be shared? (Not requested; cheap to
-  add later.)

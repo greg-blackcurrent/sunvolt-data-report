@@ -2,6 +2,7 @@
 --
 -- Run from the repo root (takes a few minutes):
 --   duckdb sunvolt-2026-12-08-debugger.duckdb < tools/data-debugger/sql/system_rating.sql
+-- `data-debugger precompute` embeds this file and runs it with the ATTACH line removed (it attaches -src itself).
 --
 -- Evidence, per system, from daily peaks over its whole history (days with >= 100 readings):
 --   bat99   p99 of daily max |BatteryWattage|. The battery ceiling is a hard inverter limit (about 1.08x rating),
